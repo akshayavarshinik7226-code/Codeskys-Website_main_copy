@@ -121,44 +121,52 @@ class StorageTests(ProjectDataCase):
 
 
 class ReviewTests(ProjectDataCase):
+    """The storage-side view of reviews; the review engine itself is covered by test_reviews.py."""
+
+    def review(self, slug):
+        r = self.post(f"/api/projects/{slug}/reviews")
+        self.assertEqual(r.status_code, 202, r.get_json())
+        from kova import jobs
+        jobs.drain(self.app.config["DATABASE"], self.app.config)
+        return self.client.get(f"/api/projects/{slug}/reviews/{r.get_json()['review']['id']}").get_json()["review"]
+
     def test_findings_come_from_evidence(self):
         slug = self.deploy(SITE | {"certs/server.key": "DB_PASSWORD=hunter2\n",
                                    "notes/key.txt": "-----BEGIN RSA PRIVATE KEY-----\nabc\n"})
-        r = self.post(f"/api/projects/{slug}/reviews")
-        self.assertEqual(r.status_code, 201, r.get_json())
-        rev = r.get_json()["review"]
-        by = {f["code"]: f for f in rev["findings"]}
-        self.assertEqual(by["security.secret_files"]["severity"], "critical")    # served as a static site
-        self.assertIn("certs/server.key", by["security.secret_files"]["evidence"])
-        self.assertIn("notes/key.txt: private key", by["security.secret_values"]["evidence"])
+        rev = self.review(slug)
+        by = {f["rule_id"]: f for f in rev["findings"]}
+        self.assertEqual(by["codeskys.security.secret_files"]["severity"], "critical")    # served as a static site
+        self.assertIn("certs/server.key", by["codeskys.security.secret_files"]["evidence"])
+        self.assertIn("notes/key.txt:1: private key (value redacted)", by["codeskys.security.secret_values"]["evidence"])
         self.assertNotIn("hunter2", json.dumps(rev))                             # values are never copied
-        self.assertIn("data/ragged.csv: 1 row do not have 2 columns like the header",
-                      by["datasets.validation"]["evidence"])
+        ragged = [f for f in rev["findings"] if f["rule_id"] == "codeskys.structure.data_files"]
+        self.assertIn("data/ragged.csv: 1 row do not have 2 columns like the header", [e for f in ragged for e in f["evidence"]])
         self.assertEqual(rev["counts"]["critical"], 1)
-        self.assertTrue(any(x.startswith("File integrity") for x in rev["passed"]))
+        self.assertTrue(any(x.startswith("Archive integrity") for x in rev["passed"]))
 
     def test_plain_credentials_in_environment_variables(self):
         slug = self.deploy({"index.html": "x"})
         self.post(f"/api/projects/{slug}/env", {"key": "STRIPE_API_KEY", "value": "x", "is_secret": False})
-        rev = self.post(f"/api/projects/{slug}/reviews").get_json()["review"]
-        f = next(f for f in rev["findings"] if f["code"] == "config.plain_secrets")
+        rev = self.review(slug)
+        f = next(f for f in rev["findings"] if f["rule_id"] == "codeskys.security.env_plain_secrets")
         self.assertEqual((f["severity"], f["evidence"]), ("high", ["STRIPE_API_KEY"]))
 
     def test_a_clean_project_has_no_invented_findings(self):
         slug = self.deploy({"index.html": "<h1>ok</h1>"})
-        rev = self.post(f"/api/projects/{slug}/reviews").get_json()["review"]
-        self.assertEqual([f for f in rev["findings"] if f["severity"] != "info"], [])
+        rev = self.review(slug)
+        source_findings = [f for f in rev["findings"] if f["category"] in ("project_structure", "security", "dependencies")]
+        self.assertEqual(source_findings, [])
+        self.assertNotEqual(rev["overall"], "passed")   # the live checks could not run in tests: not a full pass
 
     def test_comparison_shows_resolved_and_new_findings(self):
         slug = self.deploy(SITE | {"certs/server.key": "X=1"})
-        first = self.post(f"/api/projects/{slug}/reviews").get_json()["review"]
+        first = self.review(slug)
         r = self.send(f"/api/projects/{slug}/upload", {"file": (io.BytesIO(make_zip(SITE).getvalue()), "s.zip")})
         self.assertEqual(r.status_code, 201)
         from kova import jobs
         jobs.drain(self.app.config["DATABASE"], self.app.config)
-        second = self.post(f"/api/projects/{slug}/reviews").get_json()["review"]
-        got = self.client.get(f"/api/projects/{slug}/reviews/{second['id']}").get_json()["review"]
-        self.assertEqual(got["comparison"]["against"], first["id"])
-        self.assertIn("security.secret_files", [f["code"] for f in got["comparison"]["resolved"]])
+        second = self.review(slug)
+        self.assertEqual(second["comparison"]["against"], first["id"])
+        self.assertIn("codeskys.security.secret_files", [f["rule_id"] for f in second["comparison"]["resolved"]])
         listed = self.client.get(f"/api/projects/{slug}/reviews").get_json()["reviews"]
         self.assertEqual([x["id"] for x in listed], [second["id"], first["id"]])

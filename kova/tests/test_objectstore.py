@@ -223,6 +223,32 @@ class RealGarage(PlatformCase):
         listed = self.client.get(f"/api/projects/web-app/storage/{ba['id']}/objects").get_json()["objects"]
         self.assertEqual(sorted(o["key"] for o in listed), ["big.bin", "notes/a.txt"])
 
+    def test_dashboard_upload_folders_download_details_delete(self):
+        (ba, _sa), (bb, _sb), eve = self.two_tenants()
+        base = f"/api/projects/web-app/storage/{ba['id']}/objects"
+        tok = {"X-CSRF-Token": self.csrf(self.client)}
+        up = lambda key, data, ctype="text/plain": self.client.post(base + "?key=" + key, data=data,
+                                                                    headers=tok | {"Content-Type": ctype})
+        self.assertEqual(up("hello.txt", b"hello garage").status_code, 201)
+        self.assertEqual(up("docs/a.md", b"# A", "text/markdown").status_code, 201)
+        self.assertEqual(up("../escape", b"x").status_code, 422)
+        self.assertEqual(up("big.bin", b"z" * (3 * 1024 * 1024), "application/octet-stream").status_code, 422)  # quota 2 MB
+        top = self.client.get(base + "?delimiter=/").get_json()
+        self.assertEqual(([o["key"] for o in top["objects"]], top["folders"]), (["hello.txt"], ["docs/"]))
+        self.assertEqual(sorted(o["key"] for o in self.client.get(base).get_json()["objects"]), ["docs/a.md", "hello.txt"])
+        meta = self.client.get(base + "/meta?key=docs/a.md").get_json()["object"]
+        self.assertEqual((meta["size"], meta["content_type"]), (3, "text/markdown"))
+        r = self.client.get(base + "/download?key=hello.txt")
+        self.assertEqual((r.status_code, r.data), (200, b"hello garage"))
+        self.assertTrue(r.headers["Content-Disposition"].startswith("attachment"))
+        self.assertIn("sandbox", r.headers["Content-Security-Policy"])
+        # another student reaches neither the files nor the bucket through Codeskys
+        self.assertEqual(eve.get(base + "/download?key=hello.txt").status_code, 404)
+        self.assertEqual(eve.post(base + "?key=x.txt", data=b"x", headers={"X-CSRF-Token": self.csrf(eve)}).status_code, 404)
+        self.assertEqual(self.client.delete(base + "?key=hello.txt", headers=tok).status_code, 200)
+        self.assertEqual(self.client.get(base + "/download?key=hello.txt").status_code, 404)
+        self.assertEqual(self.client.get(base + "/meta?key=hello.txt").status_code, 404)
+
     def test_lifecycle_rules_are_stored_by_garage(self):
         self.as_student()
         self.create(deploy=False)

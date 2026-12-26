@@ -930,6 +930,163 @@ MIGRATIONS = [
     );
     CREATE INDEX idx_edge_requests ON edge_requests(project_id, ts);
     """,
+    # 32: review engine (kova.reviewengine). Reviews run on the job queue (queued -> running -> completed /
+    # failed / cancelled), every executed check is its own row with its status and evidence, findings point at
+    # the check that produced them. project_reviews is rebuilt only to widen its status CHECK; every existing
+    # review keeps its row and id (engine 1 = the stored-JSON reviews made before this migration).
+    """
+    CREATE TABLE project_reviews_new (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        deployment_id INTEGER REFERENCES deployments(id) ON DELETE SET NULL,
+        status TEXT NOT NULL CHECK (status IN ('queued','running','completed','failed','cancelled')),
+        scope TEXT NOT NULL,
+        summary TEXT NOT NULL,
+        findings TEXT NOT NULL,
+        created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        created_at TEXT NOT NULL,
+        duration_ms INTEGER,
+        engine INTEGER NOT NULL DEFAULT 1,
+        started_at TEXT,
+        completed_at TEXT,
+        overall TEXT,
+        total_checks INTEGER NOT NULL DEFAULT 0,
+        passed_count INTEGER NOT NULL DEFAULT 0,
+        failed_count INTEGER NOT NULL DEFAULT 0,
+        warning_count INTEGER NOT NULL DEFAULT 0,
+        skipped_count INTEGER NOT NULL DEFAULT 0,
+        error_count INTEGER NOT NULL DEFAULT 0,
+        critical_count INTEGER NOT NULL DEFAULT 0,
+        high_count INTEGER NOT NULL DEFAULT 0,
+        medium_count INTEGER NOT NULL DEFAULT 0,
+        low_count INTEGER NOT NULL DEFAULT 0,
+        info_count INTEGER NOT NULL DEFAULT 0,
+        progress_done INTEGER NOT NULL DEFAULT 0,
+        progress_total INTEGER NOT NULL DEFAULT 0,
+        current_check TEXT,
+        cancel_requested INTEGER NOT NULL DEFAULT 0,
+        rerun_of INTEGER REFERENCES project_reviews(id) ON DELETE SET NULL,
+        error TEXT
+    );
+    INSERT INTO project_reviews_new (id, project_id, deployment_id, status, scope, summary, findings, created_by,
+                                     created_at, duration_ms, completed_at)
+        SELECT id, project_id, deployment_id, status, scope, summary, findings, created_by, created_at, duration_ms,
+               created_at FROM project_reviews;
+    DROP TABLE project_reviews;
+    ALTER TABLE project_reviews_new RENAME TO project_reviews;
+    CREATE INDEX idx_project_reviews_project ON project_reviews(project_id, id);
+    CREATE UNIQUE INDEX ux_project_reviews_active ON project_reviews(project_id) WHERE status IN ('queued','running');
+    CREATE TABLE review_checks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        review_id INTEGER NOT NULL REFERENCES project_reviews(id) ON DELETE CASCADE,
+        check_id TEXT NOT NULL,
+        rule_id TEXT NOT NULL,
+        name TEXT NOT NULL,
+        category TEXT NOT NULL,
+        severity TEXT NOT NULL CHECK (severity IN ('critical','high','medium','low','info')),
+        status TEXT NOT NULL CHECK (status IN ('PASSED','FAILED','WARNING','SKIPPED','ERROR','RUNNING')),
+        mandatory INTEGER NOT NULL DEFAULT 0,
+        applicable INTEGER NOT NULL DEFAULT 1,
+        description TEXT NOT NULL DEFAULT '',
+        result TEXT NOT NULL DEFAULT '',
+        evidence TEXT NOT NULL DEFAULT '[]',
+        recommendation TEXT NOT NULL DEFAULT '',
+        duration_ms INTEGER,
+        started_at TEXT,
+        finished_at TEXT,
+        UNIQUE (review_id, check_id)
+    );
+    CREATE INDEX idx_review_checks ON review_checks(review_id, category, status);
+    CREATE TABLE review_findings (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        review_id INTEGER NOT NULL REFERENCES project_reviews(id) ON DELETE CASCADE,
+        check_row_id INTEGER REFERENCES review_checks(id) ON DELETE CASCADE,
+        rule_id TEXT NOT NULL,
+        severity TEXT NOT NULL CHECK (severity IN ('critical','high','medium','low','info')),
+        category TEXT NOT NULL,
+        title TEXT NOT NULL,
+        description TEXT NOT NULL DEFAULT '',
+        evidence TEXT NOT NULL DEFAULT '[]',
+        file TEXT,
+        line INTEGER,
+        impact TEXT NOT NULL DEFAULT '',
+        recommendation TEXT NOT NULL DEFAULT '',
+        doc_url TEXT,
+        fingerprint TEXT NOT NULL
+    );
+    CREATE INDEX idx_review_findings ON review_findings(review_id, severity);
+    CREATE TABLE review_settings (
+        project_id INTEGER PRIMARY KEY REFERENCES projects(id) ON DELETE CASCADE,
+        health_path TEXT NOT NULL DEFAULT '',
+        health_required INTEGER NOT NULL DEFAULT 0,
+        essential_paths TEXT NOT NULL DEFAULT '',
+        timeout_s INTEGER NOT NULL DEFAULT 10,
+        retries INTEGER NOT NULL DEFAULT 2,
+        updated_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        updated_at TEXT NOT NULL
+    );
+    """,
+    # 33: web application results (kova.appresults): every verification of a deployed web application (live URL,
+    # HTTP response, HTTPS / certificate, health, container) is kept as its own row; nothing is overwritten.
+    """
+    CREATE TABLE app_verifications (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        project_id INTEGER NOT NULL REFERENCES projects(id) ON DELETE CASCADE,
+        deployment_id INTEGER REFERENCES deployments(id) ON DELETE SET NULL,
+        status TEXT NOT NULL CHECK (status IN ('queued','running','completed','failed')),
+        overall TEXT,
+        url TEXT,
+        http_status INTEGER,
+        response_ms INTEGER,
+        https_result TEXT,
+        health_result TEXT,
+        error TEXT,
+        checks TEXT NOT NULL DEFAULT '[]',
+        details TEXT NOT NULL DEFAULT '{}',
+        created_by INTEGER REFERENCES users(id) ON DELETE SET NULL,
+        created_at TEXT NOT NULL,
+        started_at TEXT,
+        completed_at TEXT,
+        duration_ms INTEGER
+    );
+    CREATE INDEX idx_app_verifications ON app_verifications(project_id, id);
+    CREATE UNIQUE INDEX ux_app_verifications_active ON app_verifications(project_id) WHERE status IN ('queued','running');
+    """,
+    # 34: project API tokens (kova.account). A token with project_id set only reaches that project's
+    # /api/projects/<slug>/... and /api/deployments/<id>/... routes. request_count counts authenticated calls.
+    # Additive only: existing tokens keep project_id NULL (personal, unchanged).
+    """
+    ALTER TABLE api_tokens ADD COLUMN project_id INTEGER REFERENCES projects(id) ON DELETE CASCADE;
+    ALTER TABLE api_tokens ADD COLUMN request_count INTEGER NOT NULL DEFAULT 0;
+    CREATE INDEX idx_api_tokens_project ON api_tokens(project_id);
+    """,
+    # 35: monthly function invocation counter (kova.functions.used_this_month). Invocation rows are deleted with
+    # their function or project, so counting rows let a student reset the monthly allowance by deleting a
+    # function. Triggers keep the counter: +1 per new invocation, -1 when one is cancelled (cancelled runs
+    # never counted). Deleting functions or projects never touches it. Backfilled from the existing rows.
+    """
+    CREATE TABLE function_usage (
+        owner_id INTEGER NOT NULL,
+        month TEXT NOT NULL,
+        invocations INTEGER NOT NULL DEFAULT 0,
+        PRIMARY KEY (owner_id, month)
+    );
+    INSERT INTO function_usage (owner_id, month, invocations)
+        SELECT owner_id, substr(created_at, 1, 7), COUNT(*) FROM function_invocations
+        WHERE status != 'cancelled' GROUP BY owner_id, substr(created_at, 1, 7);
+    CREATE TRIGGER trg_function_usage_insert AFTER INSERT ON function_invocations
+    WHEN NEW.status != 'cancelled'
+    BEGIN
+        INSERT INTO function_usage (owner_id, month, invocations) VALUES (NEW.owner_id, substr(NEW.created_at, 1, 7), 1)
+        ON CONFLICT(owner_id, month) DO UPDATE SET invocations = invocations + 1;
+    END;
+    CREATE TRIGGER trg_function_usage_cancel AFTER UPDATE OF status ON function_invocations
+    WHEN NEW.status = 'cancelled' AND OLD.status != 'cancelled'
+    BEGIN
+        UPDATE function_usage SET invocations = MAX(invocations - 1, 0)
+        WHERE owner_id = NEW.owner_id AND month = substr(NEW.created_at, 1, 7);
+    END;
+    """,
 ]
 
 

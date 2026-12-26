@@ -200,6 +200,11 @@ class FunctionsApi(PlatformCase):
         self.assertIn("5,000 function invocations are used up", r.get_json()["error"])
         self.assertEqual(self.call("post", self.base(f) + "/invoke", {"background": True}).status_code, 429)
         self.assertEqual(self.client.get("/api/projects/web-app/functions").get_json()["used_this_month"], 5000)
+        # Deleting the function (its invocation rows go with it) must not give the allowance back.
+        self.assertEqual(self.call("delete", self.base(f), {"confirm": f["name"]}).status_code, 200)
+        self.assertEqual(self.client.get("/api/projects/web-app/functions").get_json()["used_this_month"], 5000)
+        again = self.make()
+        self.assertEqual(self.call("post", self.base(again) + "/invoke").status_code, 429)
 
     def test_http_trigger_is_sandboxed(self):
         f = self.make(http_enabled=True)
@@ -222,6 +227,9 @@ class FunctionsApi(PlatformCase):
         self.assertNotIn("cookie", event["headers"])
         self.assertNotIn("authorization", event["headers"])
         self.assertEqual(event["headers"]["x-thing"], "1")
+        self.assertIsNone(event["json"])                        # plain text body: nothing to parse
+        anon.post("/fn/web-app/hello", json={"n": 2})
+        self.assertEqual(self.runner.calls[-1]["event"]["json"], {"n": 2})
         # Redirect status codes are not passed on either.
         self.runner.answers = [{"status": "ok", "result": {"statusCode": 302, "body": ""}, "logs": "", "duration_ms": 1}]
         self.assertEqual(anon.get("/fn/web-app/hello").status_code, 200)

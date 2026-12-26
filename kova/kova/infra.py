@@ -369,7 +369,8 @@ def security(slug):
     env = db.execute("SELECT COUNT(*) n, SUM(is_secret) s FROM env_vars WHERE project_id = ?", (p["id"],)).fetchone()
     members = db.execute("SELECT role, COUNT(*) n FROM project_members WHERE project_id = ? GROUP BY role", (p["id"],)).fetchall() \
         if _table(db, "project_members") else []
-    review = db.execute("SELECT id, created_at, findings FROM project_reviews WHERE project_id = ? ORDER BY id DESC LIMIT 1",
+    review = db.execute("SELECT id, created_at, findings FROM project_reviews WHERE project_id = ? AND status = 'completed' "
+                        "ORDER BY id DESC LIMIT 1",
                         (p["id"],)).fetchone() if _table(db, "project_reviews") else None
     sec_findings = []
     if review is not None:

@@ -43,11 +43,17 @@ class StorageError(ValueError):
     """Safe to show to the project owner."""
 
 
+class BucketFull(StorageError):
+    """The bucket's size or file-count quota (enforced by the storage server) does not allow the upload."""
+
+
 def settings(cfg) -> dict:
     return {"admin_url": (cfg.get("STORAGE_ADMIN_URL") or "").rstrip("/"),
             "admin_token": cfg.get("STORAGE_ADMIN_TOKEN") or "",
             "endpoint": (cfg.get("STORAGE_S3_ENDPOINT") or "").rstrip("/"),
             "public_endpoint": (cfg.get("STORAGE_S3_PUBLIC_ENDPOINT") or cfg.get("STORAGE_S3_ENDPOINT") or "").rstrip("/"),
+            "app_endpoint": (cfg.get("STORAGE_S3_APP_ENDPOINT") or cfg.get("STORAGE_S3_ENDPOINT") or "").rstrip("/"),
+            "max_upload_mb": int(cfg.get("STORAGE_MAX_UPLOAD_MB", 100)),
             "region": cfg.get("STORAGE_REGION") or "garage",
             "quota_mb": int(cfg.get("STORAGE_QUOTA_MB", 1024)),
             "max_objects": int(cfg.get("STORAGE_MAX_OBJECTS", 100000))}
@@ -104,6 +110,15 @@ class GarageAdmin:
 
 
 ADMIN = GarageAdmin
+
+
+def providers(cfg) -> dict:
+    """Object storage providers behind the same bucket API. Garage is the implemented one; Cloudflare R2 is
+    listed only as unavailable until it is implemented and an administrator configures it (never students)."""
+    ok, reason = available(cfg)
+    return {"garage": {"label": "Garage (S3-compatible)", "available": ok, "reason": reason},
+            "r2": {"label": "Cloudflare R2", "available": False,
+                   "reason": "Not available: Cloudflare R2 has not been set up by an administrator on this server."}}
 
 
 def admin(cfg):
@@ -185,7 +200,7 @@ def create(db, cfg, project, user) -> tuple:
                      (project["id"], name, made["bucket_id"], made["access_key_id"], _box(cfg).encrypt(made["secret"]),
                       s["quota_mb"], s["max_objects"], "active", user["id"], now, now))
     if count == 0:      # the first bucket fills the standard variables
-        _set_env(db, cfg, project["id"], {"S3_ENDPOINT": (s["endpoint"], False), "S3_BUCKET": (name, False),
+        _set_env(db, cfg, project["id"], {"S3_ENDPOINT": (s["app_endpoint"], False), "S3_BUCKET": (name, False),
                                           "S3_REGION": (s["region"], False),
                                           "S3_ACCESS_KEY_ID": (made["access_key_id"], False),
                                           "S3_SECRET_ACCESS_KEY": (made["secret"], True)})
@@ -217,19 +232,82 @@ def _signed(cfg, row, method, key="", query=None, expires=300, public=False):
                    _box(cfg).decrypt(row["secret_cipher"]), row["bucket"], key, expires, query)
 
 
-def list_objects(cfg, row, prefix: str = "", limit: int = 100) -> list:
-    """The bucket's objects, read with the bucket's OWN key (so Codeskys cannot list beyond it either)."""
-    r = requests.get(_signed(cfg, row, "GET", query={"list-type": "2", "max-keys": str(limit), "prefix": prefix}),
-                     timeout=10)
+def _s3(method, url, **kw):
+    """One S3 request with the bucket's own key; a storage outage becomes a StorageError, never a 500."""
+    try:
+        return requests.request(method, url, allow_redirects=False, **kw)
+    except requests.RequestException as exc:
+        raise _server_error(exc) from None
+
+
+def _listing(cfg, row, prefix: str = "", limit: int = 100, delimiter: str = "") -> tuple:
+    query = {"list-type": "2", "max-keys": str(limit), "prefix": prefix}
+    if delimiter:
+        query["delimiter"] = delimiter
+    r = _s3("GET", _signed(cfg, row, "GET", query=query), timeout=10)
     if r.status_code != 200:
         raise StorageError(f"Listing failed (HTTP {r.status_code}).")
-    items = re.findall(r"<Contents>(.*?)</Contents>", r.text, re.S)
+    from html import unescape
     out = []
-    for it in items:
+    for it in re.findall(r"<Contents>(.*?)</Contents>", r.text, re.S):
         get = lambda tag: (re.search(rf"<{tag}>(.*?)</{tag}>", it, re.S) or [None, ""])[1]
-        from html import unescape
         out.append({"key": unescape(get("Key")), "size": int(get("Size") or 0), "modified": get("LastModified")})
-    return out
+    folders = [unescape(p) for p in re.findall(r"<CommonPrefixes>\s*<Prefix>(.*?)</Prefix>", r.text, re.S)]
+    truncated = "<IsTruncated>true</IsTruncated>" in r.text
+    return out, folders, truncated
+
+
+def list_objects(cfg, row, prefix: str = "", limit: int = 100) -> list:
+    """The bucket's objects, read with the bucket's OWN key (so Codeskys cannot list beyond it either)."""
+    return _listing(cfg, row, prefix, limit)[0]
+
+
+def _key(value) -> str:
+    key = str(value or "")
+    if not OBJECT_KEY.fullmatch(key) or "\\" in key or any(part in ("", ".", "..") for part in key.split("/")):
+        raise StorageError("Use a file name such as photo.png or uploads/photo.png (no leading /, no empty or .. folders).")
+    return key
+
+
+class _Sized:
+    """A request stream with a known length. Without __len__, requests would add Transfer-Encoding: chunked next
+    to Content-Length, which the storage server refuses; read() keeps the upload streamed, never buffered whole."""
+
+    def __init__(self, stream, length: int):
+        self.stream, self.length = stream, length
+
+    def __len__(self):
+        return self.length
+
+    def read(self, size=-1):
+        return self.stream.read(size)
+
+
+def put_object(cfg, row, key: str, stream, length: int, content_type: str) -> dict:
+    """Stream an upload to the storage server; success only once it answers 200."""
+    r = _s3("PUT", _signed(cfg, row, "PUT", key), data=_Sized(stream, length), timeout=(10, 600),
+            headers={"Content-Length": str(length), "Content-Type": content_type or "application/octet-stream"})
+    if r.status_code == 200:
+        return {"key": key, "size": length, "etag": r.headers.get("ETag", "").strip('"')}
+    if "quota" in r.text.lower() or r.status_code == 507:          # Garage: 403 AccessDenied "...quota is reached"
+        raise BucketFull(f"The bucket is full (its limit is {row['quota_mb']} MB or {row['max_objects']} files).")
+    raise StorageError(f"The storage server refused the upload (HTTP {r.status_code}).")
+
+
+def head_object(cfg, row, key: str) -> dict:
+    r = _s3("HEAD", _signed(cfg, row, "HEAD", key), timeout=10)
+    if r.status_code == 404:
+        raise LookupError(key)
+    if r.status_code != 200:
+        raise StorageError(f"Reading the file's details failed (HTTP {r.status_code}).")
+    return {"key": key, "size": int(r.headers.get("Content-Length") or 0), "content_type": r.headers.get("Content-Type"),
+            "modified": r.headers.get("Last-Modified"), "etag": (r.headers.get("ETag") or "").strip('"')}
+
+
+def delete_object(cfg, row, key: str):
+    r = _s3("DELETE", _signed(cfg, row, "DELETE", key), timeout=10)
+    if r.status_code not in (200, 204):
+        raise StorageError(f"Deleting the file failed (HTTP {r.status_code}).")
 
 
 def empty(cfg, row, max_objects: int = 10000) -> int:
@@ -321,8 +399,12 @@ def list_buckets(slug):
     rows = get_db().execute("SELECT * FROM storage_buckets WHERE project_id = ? AND status = 'active' ORDER BY id",
                             (p["id"],)).fetchall()
     s = settings(current_app.config)
+    measured = [r["size_bytes"] for r in rows if r["size_bytes"] is not None]
     return jsonify(buckets=[_public(r) for r in rows], available=ok, reason=reason,
-                   endpoint=s["endpoint"] if ok else None, region=s["region"])
+                   endpoint=s["app_endpoint"] if ok else None, region=s["region"],
+                   max_upload_mb=min(s["max_upload_mb"], int(current_app.config.get("MAX_UPLOAD_MB", 100))),
+                   project_bytes=sum(measured) if measured else None,
+                   providers=providers(current_app.config))
 
 
 @bp.post("/projects/<slug>/storage")
@@ -369,13 +451,121 @@ def bucket_usage(slug, bucket_id):
 @bp.get("/projects/<slug>/storage/<int:bucket_id>/objects")
 @login_required
 def bucket_objects(slug, bucket_id):
+    """The bucket's files under ``prefix`` (all of them, flat). With ``delimiter=/``: one folder only, its files
+    and its sub-folders (``prefix`` ends with /, empty = the top)."""
     row = _row(_project(slug), bucket_id)
     if row is None:
         return err("Bucket not found.", 404)
     try:
-        return jsonify(objects=list_objects(current_app.config, row, (request.args.get("prefix") or "")[:512]))
+        objects, folders, truncated = _listing(current_app.config, row, (request.args.get("prefix") or "")[:512],
+                                               1000, "/" if request.args.get("delimiter") == "/" else "")
+        return jsonify(objects=objects, folders=folders, truncated=truncated)
     except StorageError as exc:
         return err(_say(exc), 502)
+
+
+def _measure_quietly(row):
+    try:
+        measure(get_db(), current_app.config, row)
+    except StorageError:
+        pass                                         # usage is refreshed again on the next change or "Usage"
+
+
+@bp.post("/projects/<slug>/storage/<int:bucket_id>/objects")
+@login_required
+def upload_object(slug, bucket_id):
+    """Upload one file: the raw request body, streamed to the storage server (?key=folder/name.ext)."""
+    row = _row(_project(slug, "developer"), bucket_id)
+    if row is None:
+        return err("Bucket not found.", 404)
+    cfg = current_app.config
+    limit = min(settings(cfg)["max_upload_mb"], int(cfg.get("MAX_UPLOAD_MB", 100)))
+    try:
+        key = _key(request.args.get("key"))
+    except StorageError as exc:
+        return err(str(exc), 422)
+    length = request.content_length
+    if length is None:
+        return err("Send the file with a Content-Length.", 411)
+    if length > limit * 1024 * 1024:
+        return err(f"Files can be up to {limit} MB.", 413)
+    try:
+        out = put_object(cfg, row, key, request.stream, length, request.headers.get("Content-Type", "")[:200])
+    except BucketFull as exc:
+        return err(str(exc), 422)
+    except StorageError as exc:
+        return err(_say(exc), 502)
+    audit("storage.uploaded", actor_id=current_user()["id"], target=f"{row['bucket']}/{key}"[:200],
+          project_id=row["project_id"], detail=str(length))
+    _measure_quietly(row)
+    return jsonify(object=out), 201
+
+
+@bp.get("/projects/<slug>/storage/<int:bucket_id>/objects/meta")
+@login_required
+def object_meta(slug, bucket_id):
+    row = _row(_project(slug), bucket_id)
+    if row is None:
+        return err("Bucket not found.", 404)
+    try:
+        return jsonify(object=head_object(current_app.config, row, _key(request.args.get("key"))))
+    except LookupError:
+        return err("File not found.", 404)
+    except StorageError as exc:
+        return err(_say(exc), 502)
+
+
+@bp.get("/projects/<slug>/storage/<int:bucket_id>/objects/download")
+@login_required
+def download_object(slug, bucket_id):
+    """Stream one file to the browser as an attachment (never rendered on the dashboard's origin)."""
+    row = _row(_project(slug), bucket_id)
+    if row is None:
+        return err("Bucket not found.", 404)
+    try:
+        key = _key(request.args.get("key"))
+        r = _s3("GET", _signed(current_app.config, row, "GET", key), stream=True, timeout=(10, 600))
+    except StorageError as exc:
+        return err(_say(exc), 502)
+    if r.status_code == 404:
+        r.close()
+        return err("File not found.", 404)
+    if r.status_code != 200:
+        r.close()
+        return err(f"Downloading the file failed (HTTP {r.status_code}).", 502)
+    from flask import Response, g, stream_with_context
+    g.live_site = True                       # keep this sandbox policy: the app-wide headers would replace it
+    name = key.rsplit("/", 1)[-1]
+    headers = {"Content-Disposition": "attachment; filename*=UTF-8''" + quote(name, safe=""),
+               "X-Content-Type-Options": "nosniff", "Content-Security-Policy": "sandbox; default-src 'none'",
+               "Cache-Control": "no-store"}
+    if r.headers.get("Content-Length"):
+        headers["Content-Length"] = r.headers["Content-Length"]
+
+    def body():
+        try:
+            yield from r.iter_content(64 * 1024)
+        finally:
+            r.close()
+    return Response(stream_with_context(body()), status=200, headers=headers,
+                    mimetype=r.headers.get("Content-Type") or "application/octet-stream")
+
+
+@bp.delete("/projects/<slug>/storage/<int:bucket_id>/objects")
+@login_required
+def remove_object(slug, bucket_id):
+    row = _row(_project(slug, "developer"), bucket_id)
+    if row is None:
+        return err("Bucket not found.", 404)
+    try:
+        key = _key(request.args.get("key"))
+        delete_object(current_app.config, row, key)
+    except StorageError as exc:
+        return err(_say(exc), 502)
+    audit("storage.object_deleted", actor_id=current_user()["id"], target=f"{row['bucket']}/{key}"[:200],
+          project_id=row["project_id"])
+    _measure_quietly(row)
+    return jsonify(ok=True)
 
 
 @bp.post("/projects/<slug>/storage/<int:bucket_id>/sign")

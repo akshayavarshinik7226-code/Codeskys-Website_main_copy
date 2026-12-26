@@ -321,7 +321,9 @@ _trigger = trigger_deployment
 @bp.get("/frameworks")
 @login_required
 def frameworks():
+    from .dockerfiles import NODE_IMAGES
     return jsonify(frameworks=[{"id": k, **v} for k, v in FRAMEWORKS.items()],
+                   node_versions=[f"{v}.x" for v in NODE_IMAGES],
                    max_upload_mb=current_app.config["MAX_UPLOAD_MB"])
 
 
@@ -613,6 +615,10 @@ def update_project(slug):
             updates[key] = str(data[key] or "").strip()[:300]
     if "name" in updates and not updates["name"]:
         return err("Name cannot be empty.")
+    if updates.get("node_version"):
+        from .dockerfiles import NODE_IMAGES
+        if updates["node_version"].lower().removeprefix("v").split(".")[0] not in NODE_IMAGES:
+            return err("Node.js version must be one of: " + ", ".join(f"{v}.x" for v in NODE_IMAGES) + ".")
     if "branch" in updates and not updates["branch"]:
         return err("Branch cannot be empty.")
     if "root_dir" in updates:
@@ -1082,6 +1088,50 @@ def promote(dep_id):
     db.commit()
     audit("deploy.promoted", actor_id=current_user()["id"], target=f"#{d['number']}", project_id=p["id"])
     return jsonify(deployment_id=d["id"], mode="instant")
+
+
+@bp.post("/projects/<slug>/rollback")
+@login_required
+def rollback(slug):
+    """Restore the newest successful production deployment before the live one.
+
+    It runs as a new deployment of that version's commit (or uploaded archive), so it goes
+    through the same pause, plan and queue checks as any deploy and older rows stay history.
+    """
+    p = _load_project(slug)
+    if p is None:
+        return err("Project not found.", 404)
+    db = get_db()
+    data = request.get_json(silent=True) or {}
+    if data.get("deployment_id"):
+        try:
+            want = int(data["deployment_id"])
+        except (TypeError, ValueError):
+            return err("deployment_id must be a number.")
+        d = db.execute("SELECT * FROM deployments WHERE id = ? AND project_id = ? AND status = 'ready' "
+                       "AND target = 'production'", (want, p["id"])).fetchone()
+    else:
+        d = db.execute("SELECT * FROM deployments WHERE project_id = ? AND status = 'ready' AND target = 'production' "
+                       "AND id <> ? ORDER BY id DESC LIMIT 1", (p["id"], p["current_deployment_id"] or 0)).fetchone()
+    if d is None:
+        return err("There is no earlier successful deployment to roll back to.", 409)
+    if d["provider"] == "static" and d["artifact_digest"]:
+        from .statichost import artifact_dir
+        import os
+        if not os.path.isdir(artifact_dir(current_app.config, p["id"], d["id"])):
+            return err("This version was removed by the retention policy. Upload it again to restore it.", 409)
+    user = current_user()
+    if rate_limit(db, f"deploy:{user['id']}", limit=30, per_seconds=300):
+        return err("You're deploying very frequently. Wait a moment and try again.", 429)
+    try:
+        new_id = trigger_deployment(db, p, target="production", branch=d["branch"], trigger="rollback",
+                                    user_id=user["id"], commit_sha=d["commit_sha"] or None,
+                                    commit_message=f"Rollback to #{d['number']}: {d['commit_message'] or ''}".strip(),
+                                    artifact_digest=d["artifact_digest"] or "")
+    except GitError as exc:
+        return err(str(exc), _status_of(exc))
+    audit("deploy.rollback", actor_id=user["id"], target=f"#{d['number']}", project_id=p["id"])
+    return jsonify(deployment_id=new_id, rolled_back_to=d["number"]), 201
 
 
 # ------------------------------------------------------------------ live application controls

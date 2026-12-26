@@ -84,13 +84,14 @@ def create_app(test_config: dict | None = None) -> Flask:
     from .pyjobs import bp as pyjobs_bp
     from .projectdata import bp as projectdata_bp
     from .infra import bp as infra_bp
+    from .appresults import bp as appresults_bp
 
     for blueprint in (auth_bp, status_bp, pages_bp, projects_bp, account_bp, admin_bp, sites_bp,
                       providers_bp, webhooks_bp, forms_bp, billing_bp, tlsask_bp, uploads_bp, upi_bp,
                       statichost_bp, outhooks_bp, sysmetrics_bp, apidocs_bp, dbservice_bp, objectstore_bp,
                       functions_bp, monitor_bp, teams_bp, mfa_bp, siteperf_bp,
                       institutions_bp, entitlements_bp, pipelines_bp,
-                      aigateway_bp, volumes_bp, mission_bp, pyjobs_bp, projectdata_bp, infra_bp):
+                      aigateway_bp, volumes_bp, mission_bp, pyjobs_bp, projectdata_bp, infra_bp, appresults_bp):
         app.register_blueprint(blueprint)
     app.wsgi_app = VersionPrefix(app.wsgi_app)
 
@@ -156,7 +157,20 @@ def create_app(test_config: dict | None = None) -> Flask:
                     or request.path.rstrip("/") == "/api/projects/upload" or (
                     writes and (scope == "read" or not request.path.rstrip("/").endswith(DEPLOY_WRITE))):
                 return jsonify(error=f"This API token has the '{scope}' scope and cannot do that."), 403
-        db.execute("UPDATE api_tokens SET last_used_at = ? WHERE id = ?", (utcnow(), row["id"]))
+        # Tokens never manage tokens; a project token only reaches its own project and its deployments.
+        if "/api-tokens" in request.path:
+            return jsonify(error="API tokens are managed from the dashboard."), 403
+        if row["project_id"] is not None:
+            parts = request.path.rstrip("/").split("/")          # ['', 'api', 'projects', slug, ...]
+            owner = None
+            if len(parts) >= 4 and parts[2] == "projects":
+                owner = db.execute("SELECT id FROM projects WHERE slug = ?", (parts[3],)).fetchone()
+            elif len(parts) >= 4 and parts[2] == "deployments" and parts[3].isdigit():
+                owner = db.execute("SELECT project_id AS id FROM deployments WHERE id = ?", (int(parts[3]),)).fetchone()
+            if owner is None or owner["id"] != row["project_id"]:
+                return jsonify(error="This project API token only works for its own project."), 403
+        db.execute("UPDATE api_tokens SET last_used_at = ?, request_count = request_count + 1 WHERE id = ?",
+                   (utcnow(), row["id"]))
         db.commit()
         g.token_uid = row["user_id"]
         return None

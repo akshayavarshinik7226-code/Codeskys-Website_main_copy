@@ -1193,10 +1193,12 @@ def _run_coolify_compose(conn, app_config, api, s, dep, project, domain, beat, p
             databases = options.pop("databases", None)
             options.pop("missing_database", None)
             options.pop("output_mismatch", None)
+            from . import volumes as project_volumes
+            mounts = [v["mount_path"] for v in project_volumes.active_for(conn, project["id"])]                 if app_config.get("VOLUMES_ENABLED") else []
             doc = composegen.for_service(_with_auto(project, auto), dep, env_keys=keys,
                                          runtime_url=app_config["RUNTIME_GATEWAY_URL"] if dep_ref else "",
                                          app_context=source["url"] if source else "",
-                                         python=python, host=urlsplit(domain).hostname or "", **options)
+                                         python=python, host=urlsplit(domain).hostname or "", mounts=mounts, **options)
             if databases:
                 from . import manageddb
                 doc = composegen.with_databases(doc, slug=project["slug"], deployment=int(dep["id"]),

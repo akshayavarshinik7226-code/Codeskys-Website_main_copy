@@ -37,6 +37,21 @@ class Generation(unittest.TestCase):
                 users = [l for l in text.splitlines() if l.startswith("USER ")]
                 self.assertTrue(users and users[-1] != "USER root", "the runtime never runs as root")
 
+    def test_volume_mount_paths_belong_to_the_app_user(self):
+        # Docker copies the image folder's owner into a new named volume, so the unprivileged app can write to it.
+        for fw, owner in (("flask", "10001:10001"), ("nextjs", "node:node"), ("spring", "10001:10001")):
+            with self.subTest(fw=fw):
+                text, _ = dockerfiles.generate({"framework": fw}, mounts=["/data", "/srv/uploads"])
+                lines = text.splitlines()
+                mk = next(i for i, l in enumerate(lines) if "mkdir -p /data /srv/uploads" in l)
+                self.assertIn(f"chown {owner} /data /srv/uploads", lines[mk])
+                self.assertTrue(lines[mk + 1].startswith("USER "), "created before the image switches user")
+                self.assertEqual(_inline_problem(compose_escape(text)), "")
+                self.assertEqual(buildpolicy.dockerfile_problems(text), [])
+        self.assertNotIn("mkdir -p /data", dockerfiles.generate({"framework": "flask"})[0])
+        with self.assertRaises(DockerfileError):
+            dockerfiles.generate({"framework": "flask"}, mounts=["/data/../etc"])
+
     def test_python_server_is_installed_only_when_the_repository_lacks_it(self):
         # A Flask repository often lists Flask but not Gunicorn: the start command must still work.
         for fw, server in (("flask", "gunicorn"), ("django", "gunicorn"), ("fastapi", "uvicorn")):

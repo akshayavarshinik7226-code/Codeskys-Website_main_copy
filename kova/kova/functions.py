@@ -109,8 +109,11 @@ def month_start(now: datetime | None = None) -> str:
 
 
 def used_this_month(db, owner_id) -> int:
-    return db.execute("SELECT COUNT(*) FROM function_invocations WHERE owner_id = ? AND created_at >= ? "
-                      "AND status != 'cancelled'", (owner_id, month_start())).fetchone()[0]
+    """Invocations this calendar month (UTC), from the counter migration 35 keeps: it survives deleting
+    functions and projects, so deleting one never gives the allowance back."""
+    row = db.execute("SELECT invocations FROM function_usage WHERE owner_id = ? AND month = ?",
+                     (owner_id, month_start()[:7])).fetchone()
+    return row[0] if row else 0
 
 
 # ---------------------------------------------------------------- cron (minute hour day month weekday)
@@ -447,6 +450,8 @@ def _public(db, fn, project_slug) -> dict:
                       (fn["id"],)).fetchone()[0]
     queued = db.execute("SELECT COUNT(*) FROM function_invocations WHERE function_id = ? AND status IN "
                         "('queued','retrying')", (fn["id"],)).fetchone()[0]
+    last = db.execute("SELECT status, created_at, duration_ms FROM function_invocations WHERE function_id = ? "
+                      "ORDER BY id DESC LIMIT 1", (fn["id"],)).fetchone()
     return {"id": fn["id"], "name": fn["name"], "runtime": fn["runtime"], "status": fn["status"],
             "http_enabled": bool(fn["http_enabled"]), "url": f"/fn/{project_slug}/{fn['name']}" if fn["http_enabled"] else None,
             "schedule": fn["schedule"], "events": [e for e in fn["events"].split(",") if e],
@@ -455,7 +460,8 @@ def _public(db, fn, project_slug) -> dict:
             "retries": fn["retries"], "version": v["number"] if v else None, "version_sha256": v["sha256"] if v else None,
             "last_24h": {"invocations": stats["n"] or 0, "ok": stats["ok"] or 0, "failed": stats["bad"] or 0,
                          "avg_ms": round(stats["avg_ms"]) if stats["avg_ms"] is not None else None},
-            "dead_letters": dead, "queued": queued, "created_at": fn["created_at"], "updated_at": fn["updated_at"]}
+            "dead_letters": dead, "queued": queued, "created_at": fn["created_at"], "updated_at": fn["updated_at"],
+            "last_run": dict(last) if last else None}
 
 
 def _inv_public(r, full=False) -> dict:
@@ -795,7 +801,12 @@ def http_trigger(slug, name, rest):
         return err("Too many requests.", 429)
     event = {"method": request.method, "path": "/" + rest, "query": request.args.to_dict(flat=True),
              "headers": {k.lower(): v for k, v in request.headers.items() if k.lower() not in DROP_REQUEST_HEADERS},
-             "body": body.decode("utf-8", "replace")}
+             "body": body.decode("utf-8", "replace"), "json": None}
+    if body and request.mimetype == "application/json":
+        try:
+            event["json"] = json.loads(body)          # parsed for the handler; "body" keeps the raw text
+        except ValueError:
+            pass
     g.traffic_project_id = p["id"]
     out, inv = _sync(db, fn, p, "http", event)
     if inv is None:

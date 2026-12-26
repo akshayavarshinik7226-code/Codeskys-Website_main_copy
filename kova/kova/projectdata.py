@@ -12,11 +12,9 @@ Data & storage (``/api/projects/<slug>/storage/...``):
 * ``datasets``: the data files: format, size, rows/columns (CSV/TSV), parse validation, CRC status, the source
   files that reference them, and their versions across the stored deployments.
 
-Reviews (``/api/projects/<slug>/reviews``): a review runs the same analysis the deployment itself uses
-(``kova.readiness``, ``kova.projectscan``) plus security, dependency, dataset and configuration checks, and stores
-the findings. Every finding carries its evidence; severities come from fixed rules, never from a score. Git
-projects have no source on this server, so their review covers configuration, security settings and deployments,
-and says so.
+Reviews (``/api/projects/<slug>/reviews``): start, status, summary, findings, checks, cancel, rerun and history of
+reviews run by the review engine (``kova.reviewengine``, checks in ``kova.reviewchecks``) on the job queue, plus
+the per-project review settings (health endpoint, essential pages, timeout, retries).
 
 Nothing here runs uploaded code. Reads are open to every project member (viewer), downloads and new reviews to
 developers and above (kova.teams), exactly like the rest of the project API.
@@ -45,18 +43,6 @@ MAX_DOWNLOAD_BYTES = 50 * 1024 * 1024
 MAX_PROFILE_BYTES = 25 * 1024 * 1024       # data files larger than this are listed, not parsed
 MAX_SCAN_BYTES = 512 * 1024                # text files scanned for secrets / references
 MAX_VERSIONS = 10                          # stored deployments compared for dataset versions
-SEVERITIES = ("critical", "high", "medium", "low", "info")
-_SECRET_NAMES = re.compile(r"(^|/)(\.env(\.[\w-]+)?|id_rsa|id_ed25519|credentials\.json|service[-_]account.*\.json|"
-                           r"[\w.-]+\.(pem|key|p12|pfx|keystore|jks))$", re.I)
-_SECRET_EXAMPLES = re.compile(r"\.(example|sample|template|dist)$", re.I)
-_SECRET_TEXT = (("private key", re.compile(r"-----BEGIN (?:RSA |EC |OPENSSH |DSA )?PRIVATE KEY-----")),
-                ("AWS access key", re.compile(r"\bAKIA[0-9A-Z]{16}\b")),
-                ("GitHub token", re.compile(r"\bgh[pousr]_[A-Za-z0-9]{36,}\b")),
-                ("Stripe secret key", re.compile(r"\bsk_live_[A-Za-z0-9]{20,}\b")),
-                ("Slack token", re.compile(r"\bxox[abpr]-[A-Za-z0-9-]{10,}\b")))
-_TEXT_EXT = {".py", ".js", ".mjs", ".cjs", ".ts", ".jsx", ".tsx", ".json", ".yml", ".yaml", ".toml", ".ini", ".cfg",
-             ".env", ".txt", ".md", ".html", ".php", ".rb", ".go", ".java", ".sh", ".ipynb", ".conf", ".properties"}
-_SECRETISH_KEY = re.compile(r"(PASSWORD|PASSWD|SECRET|TOKEN|API_?KEY|PRIVATE|CREDENTIAL|ACCESS_KEY)", re.I)
 
 
 # ---------------------------------------------------------------------------------------------------- helpers
@@ -436,232 +422,80 @@ def storage_datasets(slug):
 
 
 # ---------------------------------------------------------------------------------------------------- reviews
+# Reviews run on the review engine (kova.reviewengine, checks in kova.reviewchecks) through the job queue.
+# Reviews stored before it (engine 1: findings as JSON only) stay readable through the same endpoints.
 
-def _finding(code, severity, category, title, detail, evidence=None, fix=""):
-    return {"code": code, "severity": severity, "category": category, "title": title, "detail": detail,
-            "evidence": [str(e)[:300] for e in (evidence or [])][:20], "recommendation": fix,
-            "fingerprint": hashlib.sha1((code + "|" + "|".join(sorted(map(str, evidence or [])))).encode()).hexdigest()[:16]}
+from . import reviewengine  # noqa: E402  (registers the "review" job handler)
 
-
-def _review_source(project, dep: dict, src: Path, findings: list, passed: list) -> dict:
-    """Findings from the stored source archive of ``dep``. Returns facts for the summary."""
-    public_files = dep["provider"] == "static"          # published as files: anything in it can be fetched
-    from . import projectscan, readiness
-    from .uploads import source_builds_enabled
-    cfg = current_app.config
-    report = readiness.check(src, cfg, root_dir=project["root_dir"] or "",
-                             builds=source_builds_enabled(get_db(), cfg))
-    facts = {"kind": report["kind"], "label": report["label"], "framework": report["framework_name"] or report["framework"],
-             "root_dir": report["root_dir"], "files": report["file_count"], "unpacked": report["unpacked"],
-             "settings": report["settings"], "counts": report["counts"], "services": report["services"]}
-    if report["kind"] == "unsafe":
-        findings.append(_finding("source.unsafe", "critical", "security", "Project must not be deployed",
-                                 report["summary"], [report["summary"]],
-                                 "Remove the intentionally vulnerable or host-access configuration."))
-    for prob in report["problems"]:
-        if report["kind"] == "unsafe":
-            continue
-        findings.append(_finding("readiness." + prob["origin"], "high", "deployment readiness",
-                                 "Deployment readiness check failed", prob["message"], [prob["message"]],
-                                 report.get("missing") or "Correct the source so a deployable application is found."))
-    for w in report["warnings"]:
-        several = w.startswith("Several applications were found")
-        findings.append(_finding("readiness.warning", "low" if several else "medium",
-                                 "project structure" if several else "build compatibility",
-                                 "Several applications in one upload" if several else "Build or runtime warning", w, [w],
-                                 "Confirm the application root in Project → Configuration." if several else
-                                 "Review the warning before the next deployment."))
-    for ch in report["checks"]:
-        (passed if ch["status"] == "pass" else []).append(f"{ch['name']}: {ch['detail']}")
-    if report["confidential"]:
-        public = public_files
-        findings.append(_finding("security.confidential_documents", "high" if public else "medium", "security",
-                                 "Documents marked confidential are in the deployed source",
-                                 "These documents contain words such as 'confidential' or 'owner-only'."
-                                 + (" The project is published as files, so they may be publicly reachable." if public else ""),
-                                 report["confidential"], "Remove private documents from the upload."))
-    with zipfile.ZipFile(src) as zf:
-        kept = _members(zf)
-        root = _root_of([n for n, _ in kept])
-        rel = {n[len(root):]: i for n, i in kept if n.startswith(root)}
-        app_root = (report["root_dir"] + "/") if report["root_dir"] else ""
-        app = {r[len(app_root):]: i for r, i in rel.items() if r.startswith(app_root)}
-
-        def read(name, base=app_root):
-            info = rel.get(base + name)
-            if info is None or info.file_size > MAX_SCAN_BYTES:
-                return None
-            try:
-                return zf.read(info).decode("utf-8", errors="replace")
-            except (zipfile.BadZipFile, OSError):
-                return None
-
-        bad = zf.testzip()
-        if bad:
-            findings.append(_finding("integrity.crc", "critical", "file integrity", "Damaged file in the archive",
-                                     "A stored file does not match its CRC-32 checksum.", [bad],
-                                     "Upload the project again from an intact copy."))
-        else:
-            passed.append(f"File integrity: {len(kept)} archive members match their CRC-32 checksums")
-        exposed = sorted(r for r in rel if _SECRET_NAMES.search(r) and not _SECRET_EXAMPLES.search(r))
-        if exposed:
-            findings.append(_finding("security.secret_files", "critical" if public_files else "high",
-                                     "security", "Secret or key files are part of the upload",
-                                     "Files that normally hold credentials were uploaded with the source. Anyone with "
-                                     "access to the project files (or the site, for static hosting) can read them.",
-                                     exposed, "Remove them and set the values as secret environment variables."))
-        hits = []
-        for r, info in rel.items():
-            if _ext(r) not in _TEXT_EXT or info.file_size > MAX_SCAN_BYTES or len(hits) >= 20:
-                continue
-            text = read(r, "") or ""
-            for label, pattern in _SECRET_TEXT:
-                if pattern.search(text):
-                    hits.append(f"{r}: {label}")
-        if hits:
-            findings.append(_finding("security.secret_values", "high", "security", "Credentials written in source files",
-                                     "Text that matches a credential format was found. The value itself is not shown.",
-                                     hits, "Revoke these credentials and read them from environment variables."))
-        else:
-            passed.append("Secret scan: no private keys or known token formats in text files")
-        files = set(app)
-        try:
-            paths = projectscan.machine_paths(files, read)
-        except Exception:
-            paths = []
-        if paths:
-            findings.append(_finding("runtime.machine_paths", "medium", "runtime compatibility",
-                                     "Paths from the developer's computer",
-                                     "The code opens files by absolute paths that do not exist on a server.",
-                                     [f"{f}: {t}" for f, t in paths], "Use paths relative to the project folder."))
-        if any(f.endswith(".py") for f in files):
-            try:
-                add, unknown = projectscan.missing_python_packages(files, read)
-            except Exception:
-                add, unknown = [], []
-            if add and "requirements.txt" in files:
-                findings.append(_finding("dependencies.unlisted", "medium", "dependencies",
-                                         "Imported packages missing from requirements.txt",
-                                         "Codeskys installs them at build time, without a version you chose.", add,
-                                         "Add them to requirements.txt with versions."))
-            if unknown:
-                findings.append(_finding("dependencies.unknown_imports", "low", "dependencies",
-                                         "Imports Codeskys cannot match to a package",
-                                         "If one of these is not a module of the project, the app fails with "
-                                         "ModuleNotFoundError.", unknown[:12], "List the providing package in requirements.txt."))
-        reqs = read("requirements.txt")
-        if reqs:
-            loose = [ln.strip() for ln in reqs.splitlines()
-                     if ln.strip() and not ln.strip().startswith(("#", "-")) and not re.search(r"[=<>~!]=|@", ln)]
-            if loose:
-                findings.append(_finding("dependencies.unpinned", "low", "dependencies", "Unpinned Python dependencies",
-                                         f"{len(loose)} requirement(s) have no version, so a later build can install a "
-                                         "different release.", loose[:15], "Pin versions (package==1.2.3)."))
-            else:
-                passed.append("Dependencies: every requirement in requirements.txt has a version")
-        if "package.json" in files and not files & {"package-lock.json", "yarn.lock", "pnpm-lock.yaml", "bun.lockb"}:
-            findings.append(_finding("dependencies.no_lockfile", "low", "dependencies", "No Node.js lockfile",
-                                     "Without a lockfile every build resolves dependency versions again.",
-                                     ["package.json"], "Commit package-lock.json (or the lockfile of your manager)."))
-        empty = sorted(r for r, i in rel.items() if i.file_size == 0 and _ext(r) in DATA_FORMATS)
-        if empty:
-            findings.append(_finding("datasets.empty", "low", "dataset integrity", "Empty data files", "These data "
-                                     "files contain no bytes.", empty, "Upload the complete dataset."))
-        ragged = []
-        for r, info in rel.items():
-            if _ext(r) in (".csv", ".tsv", ".json") and 0 < info.file_size <= MAX_PROFILE_BYTES:
-                try:
-                    prof = profile(r, zf.read(info), info.file_size)
-                except (zipfile.BadZipFile, OSError):
-                    continue
-                if prof["validation"] in ("warning", "invalid"):
-                    ragged.append(f"{r}: {prof['detail']}")
-        if ragged:
-            findings.append(_finding("datasets.validation", "medium", "dataset integrity", "Data files that do not "
-                                     "parse cleanly", "Validation found structural problems.", ragged,
-                                     "Fix the rows or files listed."))
-    return facts
+_COUNT_COLS = (("total", "total_checks"), ("passed", "passed_count"), ("failed", "failed_count"),
+               ("warning", "warning_count"), ("skipped", "skipped_count"), ("error", "error_count"))
 
 
-def run_review(project, user_id) -> dict:
-    """Run and store one review; returns the stored row as the API shows it."""
-    from .projects import _dep_public
-    db = get_db()
-    started = time.monotonic()
-    findings, passed = [], []
-    facts, scope = {}, []
-    dep, src = _source(project) if project["source_type"] == "upload" else (None, None)
-    status = "completed"
-    if src is not None:
-        scope.append("source")
-        try:
-            facts = _review_source(project, dep, src, findings, passed)
-        except (zipfile.BadZipFile, OSError) as exc:
-            status = "failed"
-            findings.append(_finding("review.source_unreadable", "high", "file integrity", "The stored source could "
-                                     "not be read", str(exc)[:200], [], "Upload the project again."))
-    else:
-        findings.append(_finding("review.no_source", "info", "project structure", "Source code not analysed",
-                                 _no_source(project), [], ""))
-    # Configuration and security settings
-    scope.append("configuration")
-    env = db.execute("SELECT key, is_secret FROM env_vars WHERE project_id = ?", (project["id"],)).fetchall()
-    plain = sorted(e["key"] for e in env if not e["is_secret"] and _SECRETISH_KEY.search(e["key"]))
-    if plain:
-        findings.append(_finding("config.plain_secrets", "high", "configuration", "Credentials stored as plain "
-                                 "environment variables", "These variables look like credentials but are not marked "
-                                 "secret, so their values are shown to everyone with access to the project.", plain,
-                                 "Mark them as secret in Environment variables."))
-    elif env:
-        passed.append(f"Environment variables: {len(env)} set, credential-like names are all secret")
-    if project["source_type"] != "upload" and not project["webhook_secret"]:
-        findings.append(_finding("config.webhook_secret", "low", "security", "Webhook signing secret not set",
-                                 "Push webhooks cannot be verified.", [], "Rotate the hook URLs in DevOps."))
-    # Deployment state
-    scope.append("deployments")
-    latest = db.execute("SELECT * FROM deployments WHERE project_id = ? ORDER BY id DESC LIMIT 1",
-                        (project["id"],)).fetchone()
-    if latest is None:
-        findings.append(_finding("deploy.none", "medium", "application health", "Never deployed",
-                                 "The project has no deployment yet.", [], "Deploy the project."))
-    else:
-        pub = _dep_public(latest)
-        ident = f"deployment #{latest['number']}"
-        if latest["status"] == "failed":
-            findings.append(_finding("deploy.failed", "high", "application health", "Latest deployment failed",
-                                     pub.get("error") or "The deployment failed.", [ident],
-                                     "Open the deployment for its logs and diagnosis, correct it and redeploy."))
-        elif latest["status"] == "expired":
-            findings.append(_finding("deploy.expired", "info", "application health", "Latest deployment expired",
-                                     "The deployment reached the end of its hosting period.", [ident], ""))
-        elif latest["status"] == "ready":
-            passed.append(f"Deployment: {ident} is ready")
-        elif latest["status"] in ("queued", "building"):
-            findings.append(_finding("deploy.in_progress", "info", "application health", "Deployment in progress",
-                                     "The review reflects the archive of this deployment; its outcome is not known yet.",
-                                     [ident], ""))
-    order = {s: i for i, s in enumerate(SEVERITIES)}
-    findings.sort(key=lambda f: (order[f["severity"]], f["category"], f["code"]))
-    counts = {s: sum(1 for f in findings if f["severity"] == s) for s in SEVERITIES}
-    summary = {"counts": counts, "passed": passed, "facts": facts,
-               "source_deployment": {"id": dep["id"], "number": dep["number"]} if dep else None}
-    ms = int((time.monotonic() - started) * 1000)
-    cur = db.execute("INSERT INTO project_reviews (project_id, deployment_id, status, scope, summary, findings, "
-                     "created_by, created_at, duration_ms) VALUES (?,?,?,?,?,?,?,?,?)",
-                     (project["id"], dep["id"] if dep else None, status, ",".join(scope), json.dumps(summary),
-                      json.dumps(findings), user_id, utcnow(), ms))
-    db.commit()
-    return _review_public(db.execute("SELECT * FROM project_reviews WHERE id = ?", (cur.lastrowid,)).fetchone(), True)
+def _finding_public(f) -> dict:
+    keys = f.keys()
+    return {"id": f["id"], "rule_id": f["rule_id"], "code": f["rule_id"], "severity": f["severity"],
+            "category": f["category"], "category_label": reviewengine.CATEGORY_LABELS.get(f["category"], f["category"]),
+            "title": f["title"], "description": f["description"], "detail": f["description"],
+            "evidence": json.loads(f["evidence"]), "file": f["file"], "line": f["line"], "impact": f["impact"],
+            "recommendation": f["recommendation"], "doc_url": f["doc_url"], "fingerprint": f["fingerprint"],
+            "check_id": f["check_id"] if "check_id" in keys else None,
+            "check_name": f["check_name"] if "check_name" in keys else None}
+
+
+def _check_public(c) -> dict:
+    return {"id": c["id"], "check_id": c["check_id"], "rule_id": c["rule_id"], "name": c["name"],
+            "category": c["category"], "category_label": reviewengine.CATEGORY_LABELS.get(c["category"], c["category"]),
+            "severity": c["severity"], "status": c["status"], "mandatory": bool(c["mandatory"]),
+            "applicable": bool(c["applicable"]), "description": c["description"], "result": c["result"],
+            "evidence": json.loads(c["evidence"]), "recommendation": c["recommendation"],
+            "duration_ms": c["duration_ms"], "started_at": c["started_at"], "finished_at": c["finished_at"]}
+
+
+_FINDINGS_SQL = ("SELECT f.*, c.check_id, c.name AS check_name FROM review_findings f "
+                 "LEFT JOIN review_checks c ON c.id = f.check_row_id WHERE f.review_id = ?")
+_SEV_ORDER = "CASE f.severity WHEN 'critical' THEN 0 WHEN 'high' THEN 1 WHEN 'medium' THEN 2 WHEN 'low' THEN 3 ELSE 4 END"
 
 
 def _review_public(row, full=False) -> dict:
-    summary = json.loads(row["summary"])
-    out = {"id": row["id"], "status": row["status"], "scope": row["scope"].split(","), "created_at": row["created_at"],
-           "duration_ms": row["duration_ms"], "counts": summary["counts"],
-           "source_deployment": summary.get("source_deployment")}
-    if full:
-        out.update(findings=json.loads(row["findings"]), passed=summary.get("passed", []), facts=summary.get("facts", {}))
+    summary = json.loads(row["summary"] or "{}")
+    engine2 = row["engine"] >= 2
+    counts = {s: row[f"{s}_count"] for s in reviewengine.SEVERITIES} if engine2 else summary.get("counts", {})
+    out = {"id": row["id"], "engine": row["engine"], "status": row["status"], "overall": row["overall"],
+           "scope": row["scope"].split(","), "created_at": row["created_at"], "started_at": row["started_at"],
+           "completed_at": row["completed_at"], "duration_ms": row["duration_ms"], "counts": counts,
+           "checks_summary": {k: row[col] for k, col in _COUNT_COLS} if engine2 else None,
+           "progress": {"done": row["progress_done"], "total": row["progress_total"], "current": row["current_check"]},
+           "source_deployment": summary.get("source_deployment"), "error": row["error"], "rerun_of": row["rerun_of"]}
+    if not full:
+        return out
+    db = get_db()
+    if engine2:
+        checks = [_check_public(c) for c in db.execute("SELECT * FROM review_checks WHERE review_id = ? ORDER BY id",
+                                                       (row["id"],))]
+        findings = [_finding_public(f) for f in db.execute(_FINDINGS_SQL + f" ORDER BY {_SEV_ORDER}, f.category, f.id",
+                                                           (row["id"],))]
+        cats = []
+        for key, label in reviewengine.CATEGORIES:
+            mine = [c for c in checks if c["category"] == key]
+            cats.append({"key": key, "label": label, "total": len(mine),
+                         **{s.lower(): sum(1 for c in mine if c["status"] == s) for s in reviewengine.STATUSES}})
+        out.update(findings=findings, checks=checks, categories=cats,
+                   passed=[f"{c['name']}: {c['result']}" for c in checks if c["status"] == "PASSED"])
+    else:            # engine 1: the findings JSON stored before the review engine
+        out.update(findings=[f | {"id": None, "rule_id": f.get("code"), "description": f.get("detail", ""),
+                                  "category_label": f.get("category"), "file": None, "line": None, "impact": "",
+                                  "doc_url": None} for f in json.loads(row["findings"] or "[]")],
+                   checks=[], categories=[], passed=summary.get("passed", []))
+    out.update(facts=summary.get("facts", {}), source=summary.get("source"))
     return out
+
+
+def _review_row(p, review_id):
+    return get_db().execute("SELECT * FROM project_reviews WHERE id = ? AND project_id = ?", (review_id, p["id"])).fetchone()
+
+
+def _review_not_found():
+    return jsonify(error="Review not found."), 404
 
 
 @bp.get("/projects/<slug>/reviews")
@@ -670,24 +504,145 @@ def list_reviews(slug):
     p = _project(slug)
     if p is None:
         return _not_found()
-    rows = get_db().execute("SELECT * FROM project_reviews WHERE project_id = ? ORDER BY id DESC LIMIT 100",
-                            (p["id"],)).fetchall()
-    return jsonify(reviews=[_review_public(r) for r in rows], can_run=_project(slug, "developer") is not None)
+    db = get_db()
+    reviewengine.reap_stale(db, current_app.config)
+    rows = db.execute("SELECT * FROM project_reviews WHERE project_id = ? ORDER BY id DESC LIMIT 100", (p["id"],)).fetchall()
+    active = next((r["id"] for r in rows if r["status"] in ("queued", "running")), None)
+    return jsonify(reviews=[_review_public(r) for r in rows], active=active,
+                   can_run=_project(slug, "developer") is not None)
+
+
+def _start(p, rerun_of=None):
+    from .ratelimit import rate_limit
+    user, db = current_user(), get_db()
+    reviewengine.reap_stale(db, current_app.config)
+    active = db.execute("SELECT id FROM project_reviews WHERE project_id = ? AND status IN ('queued','running')",
+                        (p["id"],)).fetchone()
+    if active is not None:          # a double click must not start a second review (nor use up the limit)
+        return jsonify(error=f"Review #{active['id']} is already running for this project.", review_id=active["id"]), 409
+    if rate_limit(db, f"review:{p['id']}", limit=10, per_seconds=300):
+        return jsonify(error="Reviews are running very frequently for this project. Wait a moment."), 429
+    try:
+        review_id = reviewengine.start(db, p, user["id"], rerun_of=rerun_of)
+    except reviewengine.ReviewBusy as exc:
+        return jsonify(error=str(exc), review_id=exc.review_id), 409
+    audit("project.review_started", actor_id=user["id"], target=f"review #{review_id}", project_id=p["id"],
+          detail=f"rerun of #{rerun_of}" if rerun_of else None)
+    return jsonify(review=_review_public(_review_row(p, review_id))), 202
 
 
 @bp.post("/projects/<slug>/reviews")
 @login_required
 def create_review(slug):
-    from .ratelimit import rate_limit
     p = _project(slug, "developer")
     if p is None:
         return _not_found()
-    user, db = current_user(), get_db()
-    if rate_limit(db, f"review:{p['id']}", limit=10, per_seconds=300):
-        return jsonify(error="Reviews are running very frequently for this project. Wait a moment."), 429
-    review = run_review(p, user["id"])
-    audit("project.reviewed", actor_id=user["id"], target=f"review #{review['id']}", project_id=p["id"])
-    return jsonify(review=review), 201
+    return _start(p)
+
+
+@bp.post("/projects/<slug>/reviews/<int:review_id>/rerun")
+@login_required
+def rerun_review(slug, review_id):
+    p = _project(slug, "developer")
+    if p is None:
+        return _not_found()
+    if _review_row(p, review_id) is None:
+        return _review_not_found()
+    return _start(p, rerun_of=review_id)
+
+
+@bp.post("/projects/<slug>/reviews/<int:review_id>/cancel")
+@login_required
+def cancel_review(slug, review_id):
+    p = _project(slug, "developer")
+    if p is None:
+        return _not_found()
+    row = _review_row(p, review_id)
+    if row is None:
+        return _review_not_found()
+    if row["status"] not in ("queued", "running"):
+        return jsonify(error=f"Review #{review_id} is already {row['status']}."), 409
+    state = reviewengine.cancel(get_db(), review_id)
+    audit("project.review_cancelled", actor_id=current_user()["id"], target=f"review #{review_id}", project_id=p["id"])
+    return jsonify(status=state, review=_review_public(_review_row(p, review_id)))
+
+
+@bp.get("/projects/<slug>/reviews/<int:review_id>/status")
+@login_required
+def review_status(slug, review_id):
+    p = _project(slug)
+    if p is None:
+        return _not_found()
+    reviewengine.reap_stale(get_db(), current_app.config)
+    row = _review_row(p, review_id)
+    if row is None:
+        return _review_not_found()
+    out = _review_public(row)
+    out["queue_position"] = reviewengine.queue_position(get_db(), review_id) if row["status"] == "queued" else None
+    out["cancel_requested"] = bool(row["cancel_requested"])
+    return jsonify(review=out)
+
+
+@bp.get("/projects/<slug>/reviews/<int:review_id>/summary")
+@login_required
+def review_summary(slug, review_id):
+    p = _project(slug)
+    if p is None:
+        return _not_found()
+    row = _review_row(p, review_id)
+    if row is None:
+        return _review_not_found()
+    full = _review_public(row, True)
+    return jsonify(summary={k: full[k] for k in ("id", "status", "overall", "counts", "checks_summary", "categories",
+                                                 "duration_ms", "started_at", "completed_at", "facts", "source",
+                                                 "source_deployment", "error")})
+
+
+@bp.get("/projects/<slug>/reviews/<int:review_id>/findings")
+@login_required
+def review_findings(slug, review_id):
+    p = _project(slug)
+    if p is None:
+        return _not_found()
+    row = _review_row(p, review_id)
+    if row is None:
+        return _review_not_found()
+    items = _review_public(row, True)["findings"]
+    sev, cat, q = request.args.get("severity"), request.args.get("category"), (request.args.get("q") or "").lower()
+    items = [f for f in items if (not sev or f["severity"] == sev) and (not cat or f["category"] == cat) and
+             (not q or q in (f["title"] + " " + (f["description"] or "") + " " + " ".join(f["evidence"])).lower())]
+    return jsonify(findings=items, total=len(items))
+
+
+@bp.get("/projects/<slug>/reviews/<int:review_id>/findings/<int:finding_id>")
+@login_required
+def review_finding(slug, review_id, finding_id):
+    p = _project(slug)
+    if p is None:
+        return _not_found()
+    if _review_row(p, review_id) is None:
+        return _review_not_found()
+    db = get_db()
+    f = db.execute(_FINDINGS_SQL + " AND f.id = ?", (review_id, finding_id)).fetchone()
+    if f is None:
+        return jsonify(error="Finding not found."), 404
+    c = db.execute("SELECT * FROM review_checks WHERE id = ?", (f["check_row_id"],)).fetchone()
+    return jsonify(finding=_finding_public(f), check=_check_public(c) if c else None)
+
+
+@bp.get("/projects/<slug>/reviews/<int:review_id>/checks")
+@login_required
+def review_checks(slug, review_id):
+    p = _project(slug)
+    if p is None:
+        return _not_found()
+    row = _review_row(p, review_id)
+    if row is None:
+        return _review_not_found()
+    st, cat = (request.args.get("status") or "").upper(), request.args.get("category")
+    items = [c for c in _review_public(row, True)["checks"] if (not st or c["status"] == st) and
+             (not cat or c["category"] == cat)]
+    return jsonify(checks=items, total=len(items))
 
 
 @bp.get("/projects/<slug>/reviews/<int:review_id>")
@@ -697,19 +652,72 @@ def get_review(slug, review_id):
     if p is None:
         return _not_found()
     db = get_db()
-    row = db.execute("SELECT * FROM project_reviews WHERE id = ? AND project_id = ?", (review_id, p["id"])).fetchone()
+    row = _review_row(p, review_id)
     if row is None:
-        return jsonify(error="Review not found."), 404
+        return _review_not_found()
     out = _review_public(row, True)
     against = request.args.get("compare", type=int)
-    prev = db.execute("SELECT * FROM project_reviews WHERE project_id = ? AND id = ?", (p["id"], against)).fetchone() \
-        if against else db.execute("SELECT * FROM project_reviews WHERE project_id = ? AND id < ? ORDER BY id DESC LIMIT 1",
-                                   (p["id"], review_id)).fetchone()
-    if prev is not None:
-        old = {f["fingerprint"]: f for f in json.loads(prev["findings"])}
+    prev = db.execute("SELECT * FROM project_reviews WHERE project_id = ? AND id = ? AND status = 'completed'",
+                      (p["id"], against)).fetchone() if against else \
+        db.execute("SELECT * FROM project_reviews WHERE project_id = ? AND id < ? AND status = 'completed' "
+                   "ORDER BY id DESC LIMIT 1", (p["id"], review_id)).fetchone()
+    if prev is not None and row["status"] == "completed":
+        old = {f["fingerprint"]: f for f in _review_public(prev, True)["findings"]}
         new = {f["fingerprint"]: f for f in out["findings"]}
         out["comparison"] = {"against": prev["id"], "against_at": prev["created_at"],
                              "new": [f["fingerprint"] for f in out["findings"] if f["fingerprint"] not in old],
                              "resolved": [old[k] for k in old if k not in new],
                              "unchanged": sum(1 for k in new if k in old)}
     return jsonify(review=out)
+
+
+# ---------------------------------------------------------------------------------------------- review settings
+
+_PATH_OK = re.compile(r"^/[A-Za-z0-9._~!$&'()*+,;=:@%/?-]{0,199}$")
+
+
+@bp.get("/projects/<slug>/review-settings")
+@login_required
+def get_review_settings(slug):
+    p = _project(slug)
+    if p is None:
+        return _not_found()
+    return jsonify(settings=reviewengine.load_settings(get_db(), p["id"]),
+                   can_edit=_project(slug, "developer") is not None)
+
+
+@bp.put("/projects/<slug>/review-settings")
+@login_required
+def put_review_settings(slug):
+    p = _project(slug, "developer")
+    if p is None:
+        return _not_found()
+    data = request.get_json(silent=True) or {}
+    health = str(data.get("health_path") or "").strip()
+    pages = data.get("essential_paths") or []
+    if isinstance(pages, str):
+        pages = pages.splitlines()
+    pages = [str(x).strip() for x in pages if str(x).strip()]
+    for path in ([health] if health else []) + pages:
+        if not _PATH_OK.match(path) or "//" in path or ".." in path.split("/"):
+            return jsonify(error=f"{path[:60]!r} is not a path on your site (it must start with / and name no host)."), 400
+    if len(pages) > 20:
+        return jsonify(error="At most 20 essential pages."), 400
+    try:
+        timeout = int(data.get("timeout_s", 10))
+        retries = int(data.get("retries", 2))
+    except (TypeError, ValueError):
+        return jsonify(error="Timeout and retries must be whole numbers."), 400
+    if not 3 <= timeout <= 30 or not 0 <= retries <= 3:
+        return jsonify(error="Timeout must be 3-30 seconds and retries 0-3."), 400
+    db = get_db()
+    db.execute("INSERT INTO review_settings (project_id, health_path, health_required, essential_paths, timeout_s, retries, "
+               "updated_by, updated_at) VALUES (?,?,?,?,?,?,?,?) ON CONFLICT(project_id) DO UPDATE SET "
+               "health_path = excluded.health_path, health_required = excluded.health_required, "
+               "essential_paths = excluded.essential_paths, timeout_s = excluded.timeout_s, retries = excluded.retries, "
+               "updated_by = excluded.updated_by, updated_at = excluded.updated_at",
+               (p["id"], health, 1 if data.get("health_required") else 0, "\n".join(pages), timeout, retries,
+                current_user()["id"], utcnow()))
+    db.commit()
+    audit("project.review_settings", actor_id=current_user()["id"], target=p["slug"], project_id=p["id"])
+    return jsonify(settings=reviewengine.load_settings(db, p["id"]))

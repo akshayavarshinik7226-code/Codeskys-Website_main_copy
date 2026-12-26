@@ -149,6 +149,31 @@ class DeploymentTests(PlatformCase):
         proj = self.client.get("/api/projects/web-app").get_json()["project"]
         self.assertEqual(proj["production"]["id"], second["id"])
 
+    def test_project_rollback_redeploys_previous_success(self):
+        self.as_student()
+        r = self.call("post", "/api/projects/web-app/rollback")
+        self.assertEqual(r.status_code, 404)
+        first = self.wait(self.create().get_json()["deployment_id"])
+        # One successful deployment: nothing earlier to restore.
+        self.assertEqual(self.call("post", "/api/projects/web-app/rollback").status_code, 409)
+        second = self.wait(self.call("post", "/api/projects/web-app/deploy").get_json()["deployment"]["id"])
+        r = self.call("post", "/api/projects/web-app/rollback")
+        self.assertEqual(r.status_code, 201, r.get_json())
+        self.assertEqual(r.get_json()["rolled_back_to"], first["number"])
+        third = self.wait(r.get_json()["deployment_id"])
+        self.assertEqual(third["status"], "ready")
+        self.assertNotEqual(third["id"], second["id"])
+        self.assertEqual(self.call("post", "/api/projects/web-app/rollback", {"deployment_id": "x"}).status_code, 400)
+
+    def test_saving_build_settings_does_not_deploy(self):
+        self.as_student()
+        self.wait(self.create().get_json()["deployment_id"])
+        before = len(self.client.get("/api/projects/web-app/deployments").get_json()["deployments"])
+        r = self.call("patch", "/api/projects/web-app", {"build_command": "npm run build:prod", "port": 3001})
+        self.assertEqual(r.status_code, 200, r.get_json())
+        after = len(self.client.get("/api/projects/web-app/deployments").get_json()["deployments"])
+        self.assertEqual(before, after)
+
     def test_preview_does_not_replace_production(self):
         self.as_student()
         first = self.wait(self.create().get_json()["deployment_id"])
@@ -157,6 +182,16 @@ class DeploymentTests(PlatformCase):
         self.assertEqual(prev["status"], "ready")
         proj = self.client.get("/api/projects/web-app").get_json()["project"]
         self.assertEqual(proj["production"]["id"], first["id"])
+
+    def test_runtime_version_is_checked_on_save(self):
+        self.as_student()
+        self.create(deploy=False)
+        self.assertIn("22.x", self.client.get("/api/frameworks").get_json()["node_versions"])
+        self.assertEqual(self.call("patch", "/api/projects/web-app", {"node_version": "22.x"}).status_code, 200)
+        bad = self.call("patch", "/api/projects/web-app", {"node_version": "12.x"})
+        self.assertEqual(bad.status_code, 400)
+        self.assertIn("22.x", bad.get_json()["error"])
+        self.assertEqual(self.client.get("/api/projects/web-app").get_json()["project"]["node_version"], "22.x")
 
     def test_deploy_hook(self):
         self.as_student()
@@ -219,6 +254,34 @@ class AccountAndAdminTests(PlatformCase):
                       headers={"Authorization": f"Bearer {raw}"})
         self.assertEqual(r.status_code, 201)
         self.assertEqual(anon.get("/api/projects", headers={"Authorization": "Bearer kova_wrong"}).status_code, 401)
+
+    def test_project_api_token_reaches_only_its_project(self):
+        self.as_student()
+        self.upgrade_student()
+        dep_id = self.create().get_json()["deployment_id"]
+        self.wait(dep_id)
+        self.create(name="Other", repo_url="https://github.com/acme/other", deploy=False)
+        r = self.call("post", "/api/projects/web-app/api-tokens", {"name": "ci", "scope": "read", "expires_days": 30})
+        self.assertEqual(r.status_code, 201, r.get_json())
+        raw, listed = r.get_json()["token"], r.get_json()["tokens"]
+        self.assertEqual([t["name"] for t in listed], ["ci"])
+        self.assertTrue(any(e["path"] == "/projects/web-app/deploy" for e in r.get_json()["endpoints"]))
+        # project tokens are not personal tokens
+        self.assertEqual(self.client.get("/api/tokens").get_json()["tokens"], [])
+        anon = self.app.test_client()
+        h = {"Authorization": f"Bearer {raw}"}
+        self.assertEqual(anon.get("/api/projects/web-app", headers=h).status_code, 200)
+        self.assertEqual(anon.get(f"/api/deployments/{dep_id}", headers=h).status_code, 200)
+        self.assertEqual(anon.get("/api/v1/projects/web-app/deployments", headers=h).status_code, 200)
+        self.assertEqual(anon.get("/api/projects/other", headers=h).status_code, 403)
+        self.assertEqual(anon.get("/api/projects", headers=h).status_code, 403)
+        self.assertEqual(anon.post("/api/projects/web-app/deploy", json={}, headers=h).status_code, 403)   # read scope
+        self.assertEqual(anon.get("/api/projects/web-app/api-tokens", headers=h).status_code, 403)
+        tok = self.client.get("/api/projects/web-app/api-tokens").get_json()["tokens"][0]
+        self.assertEqual(tok["request_count"], 3)
+        self.assertIsNotNone(tok["last_used_at"])
+        self.assertEqual(self.call("delete", f"/api/projects/web-app/api-tokens/{tok['id']}").get_json()["tokens"], [])
+        self.assertEqual(anon.get("/api/projects/web-app", headers=h).status_code, 401)
 
     def test_password_change(self):
         self.as_student()

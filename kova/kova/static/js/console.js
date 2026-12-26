@@ -289,19 +289,109 @@
   }));
 
   // ------------------------------------------------------------------ Reviews
+  // Backed by kova/reviewengine.py: a review runs on the job queue (queued -> running -> completed / failed /
+  // cancelled); every check is stored with its status and evidence, and the page shows exactly what was stored.
   const sevCounts = (c) => SEV.filter((s) => c[s]).map((s) => sevBadge(s).replace(">" + s + "<", ">" + c[s] + " " + s + "<")).join(" ") || "<span class='badge live'>no findings</span>";
+  const CHECK_TONE = { PASSED: "live", FAILED: "bad", WARNING: "warn", SKIPPED: "", ERROR: "bad", RUNNING: "accent" };
+  const RUN_TONE = { queued: "", running: "accent", completed: "live", failed: "bad", cancelled: "" };
+  const OVERALL = { passed: ["live", "Passed"], warnings: ["warn", "Passed with warnings"], failed: ["bad", "Failed"], incomplete: ["warn", "Incomplete"] };
+  const checkBadge = (s) => "<span class='badge " + CHECK_TONE[s] + "'>" + esc(s) + "</span>";
+  const runBadge = (s) => "<span class='badge " + (RUN_TONE[s] || "") + "'>" + esc(s) + "</span>";
+  const overallBadge = (o) => o && OVERALL[o] ? "<span class='badge " + OVERALL[o][0] + "'>" + OVERALL[o][1] + "</span>" : "";
+  const isLive = (r) => r.status === "queued" || r.status === "running";
+  const fileRef = (x) => x.file ? "<code class='small'>" + esc(x.file) + (x.line ? ":" + x.line : "") + "</code>" : "<span class='muted'>—</span>";
+  const list = (items) => "<ul class='rv-evidence'>" + items.map((e) => "<li><code>" + esc(e) + "</code></li>").join("") + "</ul>";
 
-  function reviewDetail(p, r, body) {
+  // Polls the status endpoint while a review is queued or running; calls onDone(review) when it ends.
+  function progressCard(p, r, canRun, onDone) {
+    const c = panel("Review #" + r.id + " in progress", "Checks run one after another on the Codeskys worker; this page updates by itself.");
+    const pad = el("div", "card-pad stack");
+    const line = el("div", "row wrap");
+    const bar = el("div", "meter rv-meter"); const fill = el("div"); bar.append(fill);
+    const now = el("div", "muted small");
+    pad.append(line, bar, now); c.append(pad);
+    if (canRun) {
+      const stop = K.btn("Cancel review", { cls: "ghost sm", icon: "x", onClick: async () => {
+        K.spin(stop, "Cancelling…");
+        try { const x = await Api.post("/api/projects/" + p.slug + "/reviews/" + r.id + "/cancel"); toast(x.status === "cancelled" ? "Review cancelled" : "Stopping after the current check"); }
+        catch (e) { toast(e.message, "error"); K.unspin(stop); }
+      } });
+      c.querySelector(".actions").append(stop);
+    }
+    function draw(x) {
+      const done = x.progress.done || 0, total = x.progress.total || 0;
+      line.innerHTML = runBadge(x.status) + " <span class='small'>" + (x.status === "queued"
+        ? "Waiting for the worker" + (x.queue_position ? " · " + x.queue_position + " job" + (x.queue_position === 1 ? "" : "s") + " ahead" : "")
+        : num(done) + " of " + num(total) + " checks finished") + "</span>" + (x.cancel_requested ? " <span class='badge warn'>stopping</span>" : "");
+      fill.style.width = (total ? Math.round(done * 100 / total) : 0) + "%";
+      now.textContent = x.status === "running" ? (x.progress.current ? "Running: " + x.progress.current : "Starting…") + (x.started_at ? " · started " + timeAgo(x.started_at) : "") : "Queued " + timeAgo(x.created_at);
+    }
+    draw(r);
+    const hash = location.hash;
+    (async function poll() {
+      for (;;) {
+        await new Promise((res) => setTimeout(res, 1500));
+        if (location.hash !== hash || !document.body.contains(c)) return;    // the page was left or redrawn
+        let x;
+        try { x = (await Api.get("/api/projects/" + p.slug + "/reviews/" + r.id + "/status")).review; }
+        catch (e) { now.textContent = "Could not read the progress: " + e.message + " (retrying)"; continue; }
+        if (!isLive(x)) return onDone(x);
+        draw(x);
+      }
+    })();
+    return c;
+  }
+
+  function factsCard(r) {
     const f = r.facts || {};
-    body.append(kpis(SEV.map((s) => [s, String(r.counts[s] || 0), s === "info" ? "observations" : "findings", r.counts[s] && SEV_TONE[s]])));
-    const meta = panel("Review #" + r.id, "Run " + dateTime(r.created_at) + " · " + duration(r.duration_ms) + " · scope: " + r.scope.join(", ") +
-      (r.source_deployment ? " · source of deployment #" + r.source_deployment.number : ""));
     const g = el("div", "card-pad kvgrid");
-    const add = (k, v) => g.append(el("div", "", "<span>" + esc(k) + "</span><b>" + esc(v == null || v === "" ? "—" : v) + "</b>"));
-    add("Project type", f.label); add("Framework", f.framework); add("Application root", f.root_dir ? f.root_dir + "/" : f.label ? "top of the upload" : "");
-    add("Start command", f.settings && f.settings.start); add("Install", f.settings && f.settings.install); add("Runtime", f.settings && f.settings.runtime);
-    add("Files", f.files != null ? num(f.files) + " (" + (f.unpacked || "") + ")" : ""); add("Services", f.services && f.services.length ? f.services.join(", ") : "none detected");
-    meta.append(g); body.append(meta);
+    const add = (k, v) => g.append(el("div", "", "<span>" + esc(k) + "</span><b class='" + (v === "UNKNOWN" ? "muted" : "") + "'>" + esc(v == null || v === "" ? "—" : Array.isArray(v) ? (v.length ? v.join(", ") : "none") : v) + "</b>"));
+    if (r.engine >= 2) {
+      add("Project type", f.project_type); add("Framework", f.framework); add("Language", f.language);
+      add("Runtime", f.runtime); add("Runtime version", f.runtime_version); add("Application root", f.root_dir);
+      add("Entry point", f.entry_point); add("Package manager", f.package_manager); add("Install command", f.install);
+      add("Build command", f.build); add("Start command", f.start); add("Output directory", f.output); add("Port", f.port);
+      add("Dependency files", f.dependency_files); add("Lock files", f.lock_files); add("Dockerfile", f.dockerfile);
+      add("Docker Compose", f.compose); add("Configuration files", f.config_files);
+      add("Files", f.files != null ? num(f.files) + (f.unpacked ? " (" + f.unpacked + ")" : "") : null);
+      add("Services", f.services); add("Source", f.source ? f.source + (f.source_complete === false ? " (partial)" : "") : "not available");
+    } else {
+      add("Project type", f.label); add("Framework", f.framework); add("Application root", f.root_dir ? f.root_dir + "/" : f.label ? "top of the upload" : "");
+      add("Start command", f.settings && f.settings.start); add("Install", f.settings && f.settings.install); add("Runtime", f.settings && f.settings.runtime);
+      add("Files", f.files != null ? num(f.files) + " (" + (f.unpacked || "") + ")" : ""); add("Services", f.services && f.services.length ? f.services.join(", ") : "none detected");
+    }
+    return g;
+  }
+
+  function reviewDetail(p, r, body, canRun) {
+    if (r.status === "failed" || r.status === "cancelled") {
+      body.append(el("div", "callout " + (r.status === "failed" ? "bad" : "warn"), svg("alert") + "<div><b>Review " + esc(r.status) + ".</b> " + esc(r.error || "") +
+        " Results below are the checks that finished before it stopped; it is not reported as passed.</div>"));
+    }
+    body.append(kpis(SEV.map((s) => [s, String(r.counts[s] || 0), s === "info" ? "observations" : "findings", r.counts[s] && SEV_TONE[s]])));
+    const cs = r.checks_summary;
+    if (cs) body.append(kpis([
+      ["Total checks", num(cs.total), "executed or explained"], ["Passed", num(cs.passed), "checks", cs.passed ? "" : ""],
+      ["Failed", num(cs.failed), "checks", cs.failed ? "bad" : ""], ["Warnings", num(cs.warning), "checks", cs.warning ? "warn" : ""],
+      ["Skipped", num(cs.skipped), "not applicable or not possible"], ["Errors", num(cs.error), "could not execute", cs.error ? "bad" : ""],
+      ["Duration", duration(r.duration_ms), r.started_at ? "started " + dateTime(r.started_at) : ""],
+    ]));
+    const meta = panel("Review #" + r.id, (r.started_at ? "Started " + dateTime(r.started_at) : "Run " + dateTime(r.created_at)) +
+      (r.completed_at ? " · completed " + dateTime(r.completed_at) : "") + " · " + duration(r.duration_ms) +
+      (r.source_deployment ? " · source of deployment #" + r.source_deployment.number : r.source ? " · " + r.source.origin : "") +
+      (r.rerun_of ? " · re-run of #" + r.rerun_of : ""));
+    meta.querySelector(".card-head h3").insertAdjacentHTML("beforeend", " " + runBadge(r.status) + " " + overallBadge(r.overall));
+    if (canRun && !isLive(r)) {
+      const again = K.btn("Re-run", { cls: "ghost sm", icon: "refresh", onClick: async () => {
+        K.spin(again, "Starting…");
+        try { const x = await Api.post("/api/projects/" + p.slug + "/reviews/" + r.id + "/rerun"); toast("Review #" + x.review.id + " queued"); K.go("#/projects/" + p.slug + "/reviews?id=" + x.review.id); }
+        catch (e) { toast(e.message, "error"); K.unspin(again); }
+      } });
+      meta.querySelector(".actions").append(again);
+    }
+    meta.append(factsCard(r));
+    if (r.engine < 2) meta.append(el("div", "card-pad muted small", "This review was made before the review engine: only its findings and passed checks were stored."));
+    body.append(meta);
     if (r.comparison) {
       const cmp = r.comparison;
       const c = panel("Compared with review #" + cmp.against, dateTime(cmp.against_at));
@@ -312,63 +402,143 @@
       body.append(c);
     }
     const isNew = new Set(r.comparison ? r.comparison.new : []);
-    const c = panel("Findings", "Each finding lists the evidence it is based on. Severities follow fixed rules.");
+    const c = panel("Findings", "Each finding comes from a check that failed or warned, with the evidence it is based on. Secret values are never shown.");
     c.append(dataTable({
-      rows: r.findings, empty: "No findings.", pageSize: 50,
-      searchText: (x) => x.title + " " + x.detail + " " + x.evidence.join(" "),
+      rows: r.findings, empty: r.findings.length ? "No findings match." : "No findings: no executed check failed or warned.", pageSize: 50,
+      searchText: (x) => [x.title, x.description, x.file || "", x.rule_id || "", ...(x.evidence || [])].join(" "),
       filters: [{ key: "severity", label: "Severity", options: SEV.map((s) => [s, s]), match: (x, v) => x.severity === v },
-                { key: "category", label: "Category", options: [...new Set(r.findings.map((x) => x.category))].map((x) => [x, x]), match: (x, v) => x.category === v }],
+                { key: "category", label: "Category", options: [...new Map(r.findings.map((x) => [x.category, x.category_label || x.category]))].map(([k, l]) => [k, l]), match: (x, v) => x.category === v }],
       columns: [
         { key: "severity", label: "Severity", sort: (x) => SEV.indexOf(x.severity), render: (x) => sevBadge(x.severity) },
-        { key: "title", label: "Finding", render: (x) => "<b>" + esc(x.title) + "</b>" + (isNew.has(x.fingerprint) ? " <span class='badge accent'>new</span>" : "") + "<div class='muted small'>" + esc(x.detail.slice(0, 160)) + (x.detail.length > 160 ? "…" : "") + "</div>" },
-        { key: "category", label: "Category" },
+        { key: "title", label: "Finding", cls: "rv-wide", render: (x) => "<b>" + esc(x.title) + "</b>" + (isNew.has(x.fingerprint) ? " <span class='badge accent'>new</span>" : "") + "<div class='muted small'>" + esc((x.description || "").slice(0, 160)) + ((x.description || "").length > 160 ? "…" : "") + "</div>" },
+        { key: "category", label: "Category", render: (x) => esc(x.category_label || x.category) },
+        { key: "file", label: "File", sort: (x) => x.file || "~", render: fileRef },
         { key: "evidence", label: "Evidence", sort: (x) => x.evidence.length, render: (x) => num(x.evidence.length) },
-        { key: "code", label: "Rule", render: (x) => "<code class='small'>" + esc(x.code) + "</code>" },
+        { key: "rule_id", label: "Rule", cls: "rv-rule", render: (x) => "<code class='small' title='" + esc(x.rule_id || x.code || "") + "'>" + esc(x.rule_id || x.code || "") + "</code>" },
       ],
       expand: (x) => {
         const d = el("div", "dt-more");
-        d.innerHTML = "<p>" + esc(x.detail) + "</p>" +
-          (x.evidence.length ? "<p class='small muted'>Evidence</p><ul class='rv-evidence'>" + x.evidence.map((e) => "<li><code>" + esc(e) + "</code></li>").join("") + "</ul>" : "") +
-          (x.recommendation ? "<p class='small muted'>Recommended correction</p><p>" + esc(x.recommendation) + "</p>" : "");
+        d.innerHTML = "<p>" + esc(x.description) + "</p>" +
+          "<div class='kvgrid'><div><span>Check</span><b>" + esc(x.check_id ? x.check_id + " · " + x.check_name : "—") + "</b></div>" +
+          "<div><span>Rule</span><code>" + esc(x.rule_id || x.code || "—") + "</code></div>" +
+          "<div><span>Affected file</span>" + fileRef(x) + "</div></div>" +
+          (x.impact ? "<p class='small muted'>Impact</p><p>" + esc(x.impact) + "</p>" : "") +
+          (x.evidence.length ? "<p class='small muted'>Technical evidence</p>" + list(x.evidence) : "") +
+          (x.recommendation ? "<p class='small muted'>Recommended fix</p><p>" + esc(x.recommendation) + "</p>" : "") +
+          (x.doc_url && /^https:\/\//.test(x.doc_url) ? "<p><a class='link' target='_blank' rel='noopener noreferrer' href='" + esc(x.doc_url) + "'>Documentation " + svg("external", "sm") + "</a></p>" : "");
         return d;
       },
     }));
     body.append(c);
+    if (r.checks && r.checks.length) {
+      const cats = el("div", "card-pad row wrap rv-cats");
+      r.categories.forEach((k) => cats.append(el("span", "badge " + (k.failed || k.error ? "bad" : k.warning ? "warn" : k.passed ? "live" : ""),
+        esc(k.label) + " · " + k.passed + "/" + k.total + " passed" + (k.failed ? " · " + k.failed + " failed" : "") + (k.warning ? " · " + k.warning + " warn" : "") + (k.error ? " · " + k.error + " error" : ""))));
+      const ck = panel("Checks", "Every check of this review with its actual result. Skipped checks were not counted as passed.");
+      ck.append(cats, dataTable({
+        rows: r.checks, pageSize: 60, searchText: (x) => [x.check_id, x.name, x.result, ...(x.evidence || [])].join(" "),
+        filters: [{ key: "status", label: "Status", options: ["PASSED", "FAILED", "WARNING", "SKIPPED", "ERROR"].map((s) => [s, s]), match: (x, v) => x.status === v },
+                  { key: "category", label: "Category", options: r.categories.map((k) => [k.key, k.label]), match: (x, v) => x.category === v }],
+        columns: [
+          { key: "status", label: "Status", sort: (x) => ["FAILED", "ERROR", "WARNING", "SKIPPED", "PASSED", "RUNNING"].indexOf(x.status), render: (x) => checkBadge(x.status) },
+          { key: "name", label: "Check", cls: "rv-wide", render: (x) => "<b>" + esc(x.name) + "</b>" + (x.mandatory ? " <span class='badge'>mandatory</span>" : "") + "<div class='muted small'><code>" + esc(x.check_id) + "</code> · " + esc(x.category_label) + "</div>" },
+          { key: "result", label: "Result", cls: "wrap", render: (x) => esc(x.result) },
+          { key: "duration_ms", label: "Took", cls: "num", render: (x) => x.duration_ms == null ? "—" : esc(duration(x.duration_ms)) },
+        ],
+        expand: (x) => {
+          const d = el("div", "dt-more");
+          d.innerHTML = "<p>" + esc(x.description) + "</p><div class='kvgrid'><div><span>Rule</span><code>" + esc(x.rule_id) + "</code></div>" +
+            "<div><span>Severity if it fails</span>" + sevBadge(x.severity) + "</div><div><span>Finished</span><b>" + esc(x.finished_at ? dateTime(x.finished_at) : "—") + "</b></div></div>" +
+            (x.status === "SKIPPED" ? "<p class='small muted'>Why it was skipped</p><p>" + esc(x.applicable ? "The check applies to this project but could not be carried out here, so it is not verified. " : "The check does not apply to this project. ") + esc(x.result) + "</p>" : "") +
+            (x.evidence.length ? "<p class='small muted'>Evidence</p>" + list(x.evidence) : "") +
+            (x.status !== "PASSED" && x.recommendation ? "<p class='small muted'>Recommended solution</p><p>" + esc(x.recommendation) + "</p>" : "");
+          return d;
+        },
+      }));
+      body.append(ck);
+      const notChecked = r.checks.filter((x) => (x.status === "SKIPPED" && x.applicable) || x.status === "ERROR");
+      if (notChecked.length) {
+        const nc = panel("Not verified", notChecked.length + " applicable check" + (notChecked.length === 1 ? "" : "s") + " could not be carried out. They are not counted as passed.");
+        const ul = el("ul", "card-pad small rv-evidence"); notChecked.forEach((x) => ul.append(el("li", "", checkBadge(x.status) + " <b>" + esc(x.name) + "</b> — " + esc(x.result)))); nc.append(ul);
+        body.append(nc);
+      }
+    }
     if (r.passed && r.passed.length) {
-      const ok = panel("Passed checks", r.passed.length + " checks found no problem.");
+      const ok = panel("Passed checks", r.passed.length + " checks ran and found no problem.");
       const ul = el("ul", "card-pad small rv-passed"); r.passed.forEach((x) => ul.append(el("li", "", svg("check", "sm") + " " + esc(x)))); ok.append(ul);
       body.append(ok);
     }
   }
 
-  K.route("projects/:slug/reviews", (a, params) => K.projectShell(a.slug, "reviews", async (p, body) => {
-    const list = await Api.get("/api/projects/" + p.slug + "/reviews");
-    const top = el("div", "row wrap");
-    top.append(el("span", "muted small", list.reviews.length ? list.reviews.length + " review" + (list.reviews.length === 1 ? "" : "s") + " recorded" : "No review has been run yet."), el("span", "spacer"));
-    if (list.can_run) {
-      const run = K.btn("Run review", { cls: "accent", icon: "refresh", onClick: async () => {
-        K.spin(run, "Reviewing…");
-        try { const r = await Api.post("/api/projects/" + p.slug + "/reviews"); toast("Review #" + r.review.id + " completed"); K.go("#/projects/" + p.slug + "/reviews?id=" + r.review.id); }
-        catch (e) { toast(e.message, "error"); K.unspin(run); }
+  async function settingsCard(p) {
+    const d = await Api.get("/api/projects/" + p.slug + "/review-settings");
+    const s = d.settings;
+    const c = panel("Review settings", "Health endpoint, essential pages and network limits used by the next review.");
+    const det = el("details", "card-pad rv-settings"); det.append(el("summary", "small", "Health endpoint: " + esc(s.health_path || "not configured") + " · essential pages: " + s.essential_paths.length + " · timeout " + s.timeout_s + " s · retries " + s.retries));
+    const form = el("div", "stack");
+    const field = (label, input) => { const f = el("div", "field"); f.append(el("label", "", esc(label)), input); form.append(f); return input; };
+    const hp = el("input", "input"); hp.placeholder = "/health"; hp.value = s.health_path; field("Health endpoint path (optional)", hp);
+    const req = el("input"); req.type = "checkbox"; req.checked = s.health_required;
+    const reqL = el("label", "row small"); reqL.append(req, el("span", "", "A failing health endpoint fails the review (otherwise it is a warning)")); form.append(reqL);
+    const ep = el("textarea", "input"); ep.rows = 3; ep.placeholder = "/\n/about"; ep.value = s.essential_paths.join("\n"); field("Essential pages, one path per line (optional)", ep);
+    const to = el("input", "input"); to.type = "number"; to.min = 3; to.max = 30; to.value = s.timeout_s; field("Timeout per request (seconds)", to);
+    const rt = el("input", "input"); rt.type = "number"; rt.min = 0; rt.max = 3; rt.value = s.retries; field("Retries for the home page", rt);
+    if (d.can_edit) {
+      const save = K.btn("Save settings", { cls: "sm", onClick: async () => {
+        K.spin(save, "Saving…");
+        try { await Api.put("/api/projects/" + p.slug + "/review-settings", { health_path: hp.value, health_required: req.checked, essential_paths: ep.value, timeout_s: +to.value, retries: +rt.value }); toast("Review settings saved"); }
+        catch (e) { toast(e.message, "error"); }
+        K.unspin(save);
       } });
+      form.append(save);
+    } else form.querySelectorAll("input,textarea").forEach((i) => (i.disabled = true));
+    det.append(form); c.append(det);
+    return c;
+  }
+
+  K.route("projects/:slug/reviews", (a, params) => K.projectShell(a.slug, "reviews", async (p, body) => {
+    const data = await Api.get("/api/projects/" + p.slug + "/reviews");
+    const reviews = data.reviews;
+    const top = el("div", "row wrap");
+    top.append(el("span", "muted small", reviews.length ? reviews.length + " review" + (reviews.length === 1 ? "" : "s") + " recorded" : "No review has been run yet."), el("span", "spacer"));
+    if (data.can_run) {
+      const run = K.btn("Run review", { cls: "accent", icon: "refresh", onClick: async () => {
+        K.spin(run, "Starting…");
+        try { const r = await Api.post("/api/projects/" + p.slug + "/reviews"); toast("Review #" + r.review.id + " queued"); K.go("#/projects/" + p.slug + "/reviews?id=" + r.review.id); }
+        catch (e) { toast(e.message, "error"); K.unspin(run); if (e.data && e.data.review_id) K.go("#/projects/" + p.slug + "/reviews?id=" + e.data.review_id); }
+      } });
+      if (data.active) { run.disabled = true; run.title = "Review #" + data.active + " is still running"; }
       top.append(run);
     }
     body.append(top);
-    const pick = params.id ? +params.id : (list.reviews[0] && list.reviews[0].id);
-    if (pick) {
-      try { const r = (await Api.get("/api/projects/" + p.slug + "/reviews/" + pick)).review; reviewDetail(p, r, body); }
-      catch (e) { body.append(unavailable(e.message)); }
-    }
-    if (list.reviews.length) {
-      const c = panel("Review history");
+    const pick = params.id ? +params.id : (reviews[0] && reviews[0].id);
+    const host = el("div", "stack"); body.append(host);
+    const show = async (id) => {
+      host.innerHTML = "";
+      host.append(el("div", "muted small", "Loading review #" + id + "…"));
+      try {
+        const r = (await Api.get("/api/projects/" + p.slug + "/reviews/" + id)).review;
+        host.innerHTML = "";
+        if (isLive(r)) {
+          const st = (await Api.get("/api/projects/" + p.slug + "/reviews/" + id + "/status")).review;
+          host.append(progressCard(p, st, data.can_run, (done) => { toast("Review #" + done.id + " " + done.status); K.render(); }));
+        } else reviewDetail(p, r, host, data.can_run);
+      } catch (e) { host.innerHTML = ""; host.append(unavailable(e.message)); }
+    };
+    if (pick) await show(pick);
+    else body.append(unavailable("Run a review to inspect this project's source, configuration, deployment, security, dependencies, health and performance. Every result comes from a check that actually ran; checks that cannot run here are listed as skipped."));
+    if (data.can_run || reviews.length) body.append(await settingsCard(p).catch((e) => unavailable(e.message)));
+    if (reviews.length) {
+      const c = panel("Review history", "Every review is kept; open one to see its original results.");
       c.append(dataTable({
-        rows: list.reviews, pageSize: 10,
+        rows: reviews, pageSize: 10,
         columns: [
           { key: "id", label: "Review", render: (r) => "<a class='link' href='#/projects/" + esc(p.slug) + "/reviews?id=" + r.id + "'>#" + r.id + "</a>" + (r.id === pick ? " <span class='badge accent'>shown</span>" : "") },
-          { key: "status", label: "Status", render: (r) => "<span class='badge " + (r.status === "completed" ? "live" : "bad") + "'>" + esc(r.status) + "</span>" },
-          { key: "created_at", label: "Run", render: (r) => esc(dateTime(r.created_at)) + " <span class='muted small'>" + esc(timeAgo(r.created_at)) + "</span>" },
-          { key: "source_deployment", label: "Source", sort: (r) => r.source_deployment ? r.source_deployment.number : 0, render: (r) => r.source_deployment ? "deployment #" + r.source_deployment.number : "<span class='muted'>settings only</span>" },
-          { key: "counts", label: "Findings", sortable: false, render: (r) => sevCounts(r.counts) },
+          { key: "status", label: "Status", render: (r) => runBadge(r.status) + " " + overallBadge(r.overall) },
+          { key: "created_at", label: "Run", render: (r) => esc(dateTime(r.started_at || r.created_at)) + " <span class='muted small'>" + esc(timeAgo(r.created_at)) + "</span>" },
+          { key: "checks_summary", label: "Checks", sortable: false, render: (r) => isLive(r) ? esc(r.progress.done + "/" + r.progress.total + " run") : r.checks_summary ? num(r.checks_summary.passed) + "/" + num(r.checks_summary.total) + " passed" + (r.checks_summary.failed ? " · <span class='badge bad'>" + r.checks_summary.failed + " failed</span>" : "") + (r.checks_summary.skipped ? " <span class='muted small'>· " + r.checks_summary.skipped + " skipped</span>" : "") + (r.checks_summary.error ? " · <span class='badge bad'>" + r.checks_summary.error + " error</span>" : "") : "<span class='muted'>findings only</span>" },
+          { key: "counts", label: "Findings", sortable: false, render: (r) => isLive(r) ? "—" : sevCounts(r.counts) },
+          { key: "source_deployment", label: "Source", sort: (r) => r.source_deployment ? r.source_deployment.number : 0, render: (r) => r.source_deployment ? "deployment #" + r.source_deployment.number : "<span class='muted'>—</span>" },
           { key: "duration_ms", label: "Took", cls: "num", render: (r) => esc(duration(r.duration_ms)) },
         ],
       }));

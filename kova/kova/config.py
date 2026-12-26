@@ -212,6 +212,9 @@ def build_config() -> dict:
         "STORAGE_ADMIN_TOKEN": os.environ.get("KOVA_STORAGE_ADMIN_TOKEN", "").strip(),
         "STORAGE_S3_ENDPOINT": os.environ.get("KOVA_STORAGE_S3_ENDPOINT", "").strip(),
         "STORAGE_S3_PUBLIC_ENDPOINT": os.environ.get("KOVA_STORAGE_S3_PUBLIC_ENDPOINT", "").strip(),
+        # What deployed apps use when it differs from what the website uses (local Docker: host.docker.internal).
+        "STORAGE_S3_APP_ENDPOINT": os.environ.get("KOVA_STORAGE_S3_APP_ENDPOINT", "").strip(),
+        "STORAGE_MAX_UPLOAD_MB": int(os.environ.get("KOVA_STORAGE_MAX_UPLOAD_MB", "100")),
         "STORAGE_REGION": os.environ.get("KOVA_STORAGE_REGION", "garage").strip(),
         "STORAGE_QUOTA_MB": int(os.environ.get("KOVA_STORAGE_QUOTA_MB", "1024")),
         "STORAGE_MAX_OBJECTS": int(os.environ.get("KOVA_STORAGE_MAX_OBJECTS", "100000")),

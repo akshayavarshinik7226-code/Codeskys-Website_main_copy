@@ -2171,7 +2171,7 @@
     // build settings
     const build = settingCard("Build & development", "How Codeskys builds and runs your project.");
     const bf = el("div", "field"); bf.innerHTML = "<label>Framework</label>"; const bs = el("select", "select");
-    const fws = (await Api.get("/api/frameworks")).frameworks;
+    const fwData = await Api.get("/api/frameworks"); const fws = fwData.frameworks;
     bs.innerHTML = fws.map((f) => "<option value='" + f.id + "' " + (f.id === p.framework ? "selected" : "") + ">" + esc(f.name) + "</option>").join(""); bf.append(bs);
     const brf = el("div", "field"); brf.innerHTML = "<label>Production branch</label>"; const bri = el("input", "input mono"); bri.value = p.branch; brf.append(bri);
     const g2 = el("div", "grid-2"); g2.append(bf, brf);
@@ -2181,34 +2181,43 @@
     const start = inputField("Start command", p.start_command, p.defaults.start_command);
     const g3 = el("div", "grid-2"); const rootF = inputField("Root directory", p.root_dir, "./"); const portF = inputField("Port", String(p.port), "");
     g3.append(rootF.field, portF.field);
-    build.body.append(g2, inst.field, bld.field, outp.field, start.field, g3);
-    build.save(async () => { await Api.patch("/api/projects/" + p.slug, { framework: bs.value, branch: bri.value.trim(), install_command: inst.input.value, build_command: bld.input.value, output_dir: outp.input.value, start_command: start.input.value, root_dir: rootF.input.value, port: portF.input.value || p.port }); });
+    const rvF = el("div", "field"); rvF.innerHTML = "<label>Runtime version</label>";
+    const rvS = el("select", "select"); const curNode = (p.node_version || "20.x").split(".")[0] + ".x";
+    rvS.innerHTML = fwData.node_versions.map((v) => "<option value='" + v + "'" + (v === curNode ? " selected" : "") + ">Node.js " + v + "</option>").join("");
+    const rvNote = el("div", "hint", "Python apps use the version in your project's <code>.python-version</code>, <code>runtime.txt</code> or <code>pyproject.toml</code> (3.12 when none is set).");
+    rvF.append(rvS, rvNote);
+    const PY_NOTE = rvNote.innerHTML;
+    const paintRuntime = () => {
+      const node = NODE_FRAMEWORKS.has(bs.value); rvS.style.display = node ? "" : "none"; rvNote.style.display = node ? "none" : "";
+      rvNote.innerHTML = bs.value === "docker" ? "Set by the <code>FROM</code> image in your Dockerfile." : PY_NOTE;
+    };
+    bs.addEventListener("change", paintRuntime); paintRuntime();
+    build.body.append(g2, rvF, g3, inst.field, bld.field, outp.field, start.field);
 
-    // git / auto deploy
-    const git = settingCard("Git & auto-deploy", "Control how new commits are deployed.");
-    const auto = toggleRow("Automatic deployments", "Deploy automatically when the deploy hook is called.", p.auto_deploy);
-    const prev = toggleRow("Preview deployments", "Create preview deployments for non-production branches.", p.preview_deploys);
-    git.body.append(auto.row, prev.row);
     // The free 24 hours are a plan rule, so only an administrator can change a project's lifetime.
     const ttlF = el("div", "field");
     ttlF.innerHTML = "<label>Deployment lifetime (hours) <span class='badge'>Admin</span></label><div class='hint'>Free projects are torn down automatically once they reach this age.</div>";
     const ttlI = el("input", "input"); ttlI.type = "number"; ttlI.min = "1"; ttlI.value = p.ttl_hours; ttlF.append(ttlI);
-    if (State.user.role === "admin") git.body.append(ttlF);
-    const hook = el("div", "field"); hook.style.marginTop = "6px";
-    hook.innerHTML = "<label>Webhook URLs</label><div class='hint'>Add the matching URL in your repository settings so every push redeploys. GitHub signs with the secret; GitLab sends it as a token.</div>";
-    hook.append(el("div", "muted small", "GitHub — Settings → Webhooks (content type: application/json)"));
-    hook.append(copyBox(p.hooks.github));
-    hook.append(el("div", "muted small", "GitLab — Settings → Webhooks (Secret token)"));
-    hook.append(copyBox(p.hooks.gitlab));
-    hook.append(el("div", "muted small", "Plain CI hook (POST, no signature)"));
-    hook.append(copyBox(p.hooks.generic));
-    const secretNote = el("div", "callout info");
-    secretNote.innerHTML = svg("lock") + "<div>The signing secret is stored on the server and never shown here. Use <b>Rotate</b> to issue a new one, then update it in your repository.</div>";
-    hook.append(secretNote);
-    const rotate = K.btn("Rotate hook URL", { cls: "ghost sm", icon: "refresh", onClick: () => confirmModal({ title: "Rotate deploy hook?", desc: "The current URL will stop working immediately.", confirmLabel: "Rotate", onConfirm: async () => { await Api.post("/api/projects/" + p.slug + "/hook/rotate"); toast("Hook rotated"); K.render(); } }) });
-    hook.append(rotate);
-    git.body.append(hook);
-    git.save(async () => { await Api.patch("/api/projects/" + p.slug, { auto_deploy: auto.input.checked, preview_deploys: prev.input.checked, ...(State.user.role === "admin" ? { ttl_hours: ttlI.value } : {}) }); });
+    if (State.user.role === "admin") build.body.append(ttlF);
+    const envF = el("div", "field"); envF.innerHTML = "<label>Environment variables</label>";
+    const envList = el("div", "env-mini"); envF.append(envList);
+    try {
+      const env = (await Api.get("/api/projects/" + p.slug + "/env")).env;
+      if (!env.length) envList.append(el("div", "muted small", "No variables yet."));
+      env.forEach((e) => {
+        const r = el("div", "row small"); r.style.cssText = "padding:6px 0;border-top:1px solid var(--line);gap:8px";
+        r.innerHTML = "<b class='mono ellipsis' style='flex:1;min-width:0'>" + esc(e.key) + "</b><span class='muted mono'>" + (e.is_secret ? "encrypted" : esc(String(e.value || "").slice(0, 40))) + "</span>" + e.targets.map((t) => "<span class='badge'>" + esc(t) + "</span>").join("");
+        const ed = el("button", "btn sm ghost", "Edit"); ed.onclick = () => editEnv(p, e);
+        const del = el("button", "btn sm danger-ghost", svg("trash", "sm")); del.title = "Delete " + e.key;
+        del.onclick = () => confirmModal({ title: "Delete " + e.key + "?", desc: "Remove this variable from the project.", confirmLabel: "Delete", danger: true, onConfirm: async () => { await Api.del("/api/projects/" + p.slug + "/env/" + e.id); toast("Variable deleted"); K.render(); } });
+        r.append(ed, del); envList.append(r);
+      });
+      const addEnv = K.btn("Add variable", { cls: "sm ghost", icon: "plus", onClick: () => editEnv(p) }); addEnv.style.marginTop = "8px";
+      envF.append(addEnv);
+    } catch (e) { envList.append(el("div", "muted small", esc(e.message))); }
+    build.body.append(envF);
+    build.body.append(el("div", "hint", "Saving stores these settings only. They are used the next time the project is deployed from <a href='#/projects/" + esc(p.slug) + "/deployments'>Deployments</a>; variables are saved as soon as you add or edit them."));
+    build.save(async () => { await Api.patch("/api/projects/" + p.slug, { framework: bs.value, branch: bri.value.trim(), install_command: inst.input.value, build_command: bld.input.value, output_dir: outp.input.value, start_command: start.input.value, root_dir: rootF.input.value, port: portF.input.value || p.port, ...(NODE_FRAMEWORKS.has(bs.value) ? { node_version: rvS.value } : {}), ...(State.user.role === "admin" ? { ttl_hours: ttlI.value } : {}) }); });
 
     // danger
     const danger = el("div", "card setting"); danger.style.borderColor = "var(--bad)";
@@ -2220,16 +2229,17 @@
     delRow.append(K.btn("Delete project", { cls: "danger", icon: "trash", onClick: () => deleteProject(p) }));
     dbody.append(pauseRow, el("div", "divider"), delRow); danger.append(dbody);
 
-    const cards = [nameCard, descCard.card, build.card, git.card];
-    cards.push(await outgoingHooksCard(p));
+    const admin = State.user.role === "admin";
+    const cards = [nameCard, descCard.card, build.card];
     cards.push(await databasesCard(p));
     cards.push(await storageCard(p));
     cards.push(await volumesCard(p));
     cards.push(await functionsCard(p));
-    cards.push(await monitoringCard(p));
-    cards.push(await peopleCard(p));
+    if (admin) cards.push(await monitoringCard(p));
+    cards.push(await apiAccessCard(p));
     cards.push(await aiCard(p));
-    cards.push(authorizationCard(p), liveAppCard(p), danger);
+    if (admin) cards.push(authorizationCard(p));
+    cards.push(danger);
     stack.append(...cards);
     body.append(stack);
   }));
@@ -2273,29 +2283,6 @@
     return card;
   }
 
-  // Live application controls, for real (Coolify) deployments only.
-  function liveAppCard(p) {
-    const card = el("div", "card setting");
-    card.append(el("div", "card-head", "<div><h3>Live application</h3><p>Start, stop or restart the running app without rebuilding it.</p></div>"));
-    const bd = el("div", "card-pad stack"); card.append(bd);
-    if (p.provider !== "coolify" || !p.provider_ref) {
-      bd.append(el("div", "muted small", "Available after this project's first real deployment. Simulated deployments do not run an app."));
-      return card;
-    }
-    const state = el("div", "row", "<span class='muted small'>Status: <b>" + esc(p.app_state || "unknown") + "</b></span><span class='spacer'></span>");
-    const refresh = K.btn("Refresh", { cls: "ghost sm", icon: "refresh", onClick: async () => {
-      try { const s = await Api.get("/api/projects/" + p.slug + "/app"); toast("Status: " + s.status); K.render(); }
-      catch (e) { toast(e.message, "error"); } } });
-    state.append(refresh);
-    const actions = el("div", "row");
-    const act = (label, action, cls) => K.btn(label, { cls: cls || "ghost", onClick: async () => {
-      try { await Api.post("/api/projects/" + p.slug + "/app/" + action); toast(label + " requested"); K.render(); }
-      catch (e) { toast(e.message, "error"); } } });
-    actions.append(act("Start", "start"), act("Restart", "restart"),
-      K.btn("Stop", { cls: "danger", onClick: () => confirmModal({ title: "Stop the live app?", desc: "Visitors will get an error until you start it again.", confirmLabel: "Stop", onConfirm: async () => { await Api.post("/api/projects/" + p.slug + "/app/stop"); toast("Stopped"); K.render(); } }) }));
-    bd.append(state, actions);
-    return card;
-  }
   // Managed S3-compatible object storage (kova.objectstore): a private bucket with its own key.
   async function storageCard(p) {
     const card = el("div", "card setting");
@@ -2309,16 +2296,18 @@
     $(".actions", head).append(K.btn("Add bucket", { cls: "sm", icon: "plus", onClick: async () => {
       try {
         const r = await Api.post("/api/projects/" + p.slug + "/storage");
-        showSecret("Bucket created", "Bucket " + esc(r.bucket.bucket) + ", key " + esc(r.bucket.access_key_id) + ". Copy the secret key now — Codeskys won’t show it again. Redeploy so your app gets the S3_* variables.", r.secret_access_key);
-        K.render();
+        showConnection(r.bucket, r.secret_access_key, "Bucket " + r.bucket.bucket + " created");
       } catch (e) { toast(e.message, "error"); }
     } }));
+    list.append(el("div", "card-pad muted small", "Provider: " + esc(data.providers.garage.label) + " · " + esc(data.providers.r2.reason) +
+      (data.project_bytes != null ? " · this project stores " + fmtBytes(data.project_bytes) : "") + " · uploads up to " + data.max_upload_mb + " MB per file."));
     if (!data.buckets.length) list.append(el("div", "card-pad muted small", "No buckets yet."));
     data.buckets.forEach((b) => {
       const row = el("div", "row"); row.style.cssText = "padding:12px 20px;border-top:1px solid var(--line);gap:10px";
       const used = b.size_bytes == null ? "usage not measured yet" : fmtBytes(b.size_bytes) + " of " + b.quota_mb + " MB · " + b.objects + " file(s)";
       row.innerHTML = "<div style='flex:1;min-width:0'><b class='mono ellipsis'>" + esc(b.bucket) + "</b><div class='muted small'>" + esc(used) + " · key <code>" + esc(b.access_key_id) + "</code></div></div>";
       row.append(K.btn("Files", { cls: "sm ghost", onClick: () => files(b) }));
+      row.append(K.btn("Connect", { cls: "sm ghost", onClick: () => showConnection(b) }));
       row.append(K.btn("Usage", { cls: "sm ghost", onClick: async () => { try { await Api.post("/api/projects/" + p.slug + "/storage/" + b.id + "/usage"); K.render(); } catch (e) { toast(e.message, "error"); } } }));
       row.append(K.btn("Lifecycle", { cls: "sm ghost", onClick: async () => {
         const cur = (await Api.get("/api/projects/" + p.slug + "/storage/" + b.id + "/lifecycle")).rules || {};
@@ -2328,7 +2317,7 @@
       } }));
       row.append(K.btn("New key", { cls: "sm ghost", onClick: () => confirmModal({ title: "Create a new key?", desc: "The old key stops working at once. The S3_* variables are updated; redeploy so the app uses them.", confirmLabel: "Create new key", onConfirm: async () => {
         const r = await Api.post("/api/projects/" + p.slug + "/storage/" + b.id + "/rotate");
-        showSecret("New secret key", "Key " + esc(r.access_key_id) + ". Copy the secret now — Codeskys won’t show it again.", r.secret_access_key);
+        showConnection(Object.assign({}, b, { access_key_id: r.access_key_id }), r.secret_access_key, "New key for " + b.bucket);
       } }) }));
       const del = el("button", "btn sm danger-ghost", svg("trash", "sm")); del.title = "Delete bucket";
       del.onclick = () => {
@@ -2345,22 +2334,96 @@
       };
       row.append(del); list.append(row);
     });
-    async function files(b) {
-      const bd = el("div");
-      try {
-        const r = await Api.get("/api/projects/" + p.slug + "/storage/" + b.id + "/objects");
-        if (!r.objects.length) bd.append(el("div", "muted", "This bucket is empty."));
+    // File browser for one bucket: folders, upload, download, details, delete. Every action is a real request to the
+    // storage server through Codeskys (the bucket's own key); nothing is shown as done before the server confirms it.
+    // The dashboard shows one dialog at a time, so confirming a delete or reading details reopens the browser
+    // at the same folder afterwards (``at``).
+    function files(b, at) {
+      const base = "/api/projects/" + p.slug + "/storage/" + b.id + "/objects";
+      const bd = el("div"); let prefix = at || "";
+      const bar = el("div", "row"); bar.style.cssText = "gap:8px;flex-wrap:wrap;margin-bottom:10px";
+      const crumbs = el("div", "small mono"); crumbs.style.cssText = "flex:1;min-width:0";
+      const picker = el("input"); picker.type = "file"; picker.multiple = true; picker.style.display = "none";
+      const up = K.btn("Upload files", { cls: "sm accent", icon: "plus", onClick: () => picker.click() });
+      const progress = el("div", "muted small");
+      const listBox = el("div");
+      bar.append(crumbs, up, picker); bd.append(bar, progress, listBox);
+      picker.onchange = async () => {
+        const chosen = Array.from(picker.files); picker.value = "";
+        const tooBig = chosen.filter((f) => f.size > data.max_upload_mb * 1024 * 1024);
+        if (tooBig.length) { toast(tooBig.map((f) => f.name).join(", ") + ": files can be up to " + data.max_upload_mb + " MB.", "error"); return; }
+        for (let i = 0; i < chosen.length; i++) {
+          const f = chosen[i];
+          try {
+            await Api.upload(base + "?key=" + encodeURIComponent(prefix + f.name), f, (x) => { progress.textContent = "Uploading " + f.name + " (" + (i + 1) + " of " + chosen.length + ") · " + Math.round(x * 100) + " %"; });
+          } catch (e) { progress.textContent = ""; toast(f.name + ": " + e.message, "error"); await load(); return; }
+        }
+        progress.textContent = ""; toast(chosen.length === 1 ? "Uploaded " + chosen[0].name : "Uploaded " + chosen.length + " files"); await load();
+      };
+      async function details(o) {
+        try {
+          const m = (await Api.get(base + "/meta?key=" + encodeURIComponent(o.key))).object;
+          const t = el("div", "small"); t.style.cssText = "display:grid;grid-template-columns:auto 1fr;gap:6px 14px";
+          [["Name", m.key], ["Size", fmtBytes(m.size) + " (" + m.size.toLocaleString() + " bytes)"], ["Content type", m.content_type || "—"], ["Uploaded", m.modified || "—"], ["ETag", m.etag || "—"]]
+            .forEach(([k, v]) => t.insertAdjacentHTML("beforeend", "<b>" + k + "</b><span class='mono' style='word-break:break-all'>" + esc(v) + "</span>"));
+          openModal({ title: "File details", body: t, foot: [K.btn("Back to files", { cls: "ghost", onClick: () => files(b, prefix) })] });
+        } catch (e) { toast(e.message, "error"); }
+      }
+      async function load() {
+        listBox.innerHTML = "<div class='muted small'>Loading…</div>";
+        crumbs.innerHTML = "";
+        const top = el("a", "", esc(b.bucket)); top.href = "#"; top.onclick = (e) => { e.preventDefault(); prefix = ""; load(); }; crumbs.append(top);
+        let acc = "";
+        prefix.split("/").filter(Boolean).forEach((part) => { acc += part + "/"; const at = acc; crumbs.append(" / "); const a = el("a", "", esc(part)); a.href = "#"; a.onclick = (e) => { e.preventDefault(); prefix = at; load(); }; crumbs.append(a); });
+        let r;
+        try { r = await Api.get(base + "?delimiter=/&prefix=" + encodeURIComponent(prefix)); } catch (e) { listBox.innerHTML = ""; listBox.append(el("div", "callout warn small", esc(e.message))); return; }
+        listBox.innerHTML = "";
+        if (!r.folders.length && !r.objects.length) listBox.append(el("div", "muted small", prefix ? "This folder is empty." : "This bucket is empty. Upload files, or write to it from your app with the S3 variables."));
+        r.folders.forEach((f) => {
+          const line = el("div", "row small"); line.style.cssText = "gap:10px;padding:6px 0;border-top:1px solid var(--line)";
+          const a = el("a", "mono", "📁 " + esc(f.slice(prefix.length))); a.href = "#"; a.style.flex = "1"; a.onclick = (e) => { e.preventDefault(); prefix = f; load(); };
+          line.append(a); listBox.append(line);
+        });
         r.objects.forEach((o) => {
-          const line = el("div", "row small"); line.style.gap = "10px";
-          line.innerHTML = "<span class='mono ellipsis' style='flex:1;min-width:0'>" + esc(o.key) + "</span><span class='muted'>" + fmtBytes(o.size) + "</span>";
+          const line = el("div", "row small"); line.style.cssText = "gap:10px;padding:6px 0;border-top:1px solid var(--line)";
+          line.innerHTML = "<span class='mono ellipsis' style='flex:1;min-width:0'>" + esc(o.key.slice(prefix.length)) + "</span><span class='muted'>" + fmtBytes(o.size) + "</span><span class='muted'>" + esc(o.modified ? timeAgo(o.modified) : "") + "</span>";
+          const dl = el("a", "btn sm ghost", "Download"); dl.href = base + "/download?key=" + encodeURIComponent(o.key);
+          line.append(dl, K.btn("Details", { cls: "sm ghost", onClick: () => details(o) }));
           line.append(K.btn("Link", { cls: "sm ghost", onClick: async () => {
             try { const s = await Api.post("/api/projects/" + p.slug + "/storage/" + b.id + "/sign", { key: o.key, expires: 900 });
               showSecret("Download link (15 minutes)", "Anyone with this link can download the file until it expires.", s.url); } catch (e) { toast(e.message, "error"); }
           } }));
-          bd.append(line);
+          const del = el("button", "btn sm danger-ghost", svg("trash", "sm")); del.title = "Delete " + o.key;
+          del.onclick = () => confirmModal({ title: "Delete " + o.key.slice(prefix.length) + "?", desc: "The file is removed from the bucket and cannot be recovered.", confirmLabel: "Delete", danger: true,
+            onConfirm: async () => { await Api.del(base + "?key=" + encodeURIComponent(o.key)); toast("File deleted"); files(b, prefix); } });
+          line.append(del); listBox.append(line);
         });
-      } catch (e) { bd.append(el("div", "muted", esc(e.message))); }
-      openModal({ title: "Files in " + b.bucket, body: bd, foot: [K.btn("Close", { cls: "ghost", onClick: K.closeLayer })] });
+        if (r.truncated) listBox.append(el("div", "muted small", "Showing the first 1,000 entries of this folder."));
+      }
+      openModal({ title: "Files in " + b.bucket, body: bd, wide: true, foot: [K.btn("Close", { cls: "ghost", onClick: () => { K.closeLayer(); K.render(); } })] });
+      load();
+    }
+    // How a deployed app reaches the bucket: the S3_* variables Codeskys adds, and a boto3 example using them.
+    function connection(b, secret) {
+      const v = { S3_ENDPOINT: data.endpoint, S3_BUCKET: b.bucket, S3_REGION: data.region, S3_ACCESS_KEY_ID: b.access_key_id };
+      const box = el("div", "stack");
+      const t = el("div", "small"); t.style.cssText = "display:grid;grid-template-columns:auto 1fr;gap:6px 14px";
+      Object.entries(v).forEach(([k, val]) => t.insertAdjacentHTML("beforeend", "<code>" + k + "</code><span class='mono' style='word-break:break-all'>" + esc(val) + "</span>"));
+      t.insertAdjacentHTML("beforeend", "<code>S3_SECRET_ACCESS_KEY</code><span class='muted'>" + (secret ? "shown below — copy it now, Codeskys won't show it again" : "encrypted; shown only when the key is created or regenerated") + "</span>");
+      const code = "import os\nimport boto3\nfrom botocore.config import Config\n\ns3 = boto3.client(\n    \"s3\",\n    endpoint_url=os.environ[\"S3_ENDPOINT\"],             # " + v.S3_ENDPOINT +
+        "\n    region_name=os.environ[\"S3_REGION\"],               # " + v.S3_REGION +
+        "\n    aws_access_key_id=os.environ[\"S3_ACCESS_KEY_ID\"],  # " + v.S3_ACCESS_KEY_ID +
+        "\n    aws_secret_access_key=os.environ[\"S3_SECRET_ACCESS_KEY\"],\n    config=Config(s3={\"addressing_style\": \"path\"}),\n)\n\ns3.upload_file(\"example.txt\", os.environ[\"S3_BUCKET\"], \"example.txt\")   # " + v.S3_BUCKET + "\n";
+      const pre = el("pre", "mono small"); pre.style.cssText = "white-space:pre;overflow-x:auto;margin:0;padding:12px;border:1px solid var(--line);border-radius:8px"; pre.textContent = code;
+      const cp = K.btn("Copy example", { cls: "sm ghost", icon: "copy", onClick: () => navigator.clipboard.writeText(code).then(() => toast("Copied")) });
+      box.append(t);
+      if (secret) { const s = el("div", "token-new"); s.append(el("div", "secret-reveal", esc(secret))); s.append(K.btn("Copy secret", { cls: "sm", icon: "copy", onClick: () => navigator.clipboard.writeText(secret).then(() => toast("Copied")) })); box.append(s); }
+      box.append(el("div", "hint", "Codeskys adds these variables to the project's environment (the first bucket only). Redeploy so the app receives them. The key reads and writes this bucket only."), pre, el("div"));
+      box.lastChild.append(cp);
+      return box;
+    }
+    function showConnection(b, secret, title) {
+      openModal({ title: title || "Connect " + b.bucket, body: connection(b, secret), wide: true, foot: [K.btn("Done", { cls: "accent", onClick: () => { K.closeLayer(); K.render(); } })] });
     }
     return card;
   }
@@ -2388,7 +2451,8 @@
         "<div class='muted small'>" + esc(data.runtimes[f.runtime] || f.runtime) + " · v" + esc(String(f.version)) + " · " + triggers +
         " · 24 h: " + s.invocations + " run(s), " + s.failed + " failed" + (s.avg_ms != null ? ", avg " + s.avg_ms + " ms" : "") +
         (f.dead_letters ? " · <b>" + f.dead_letters + " dead letter(s)</b>" : "") + (f.queued ? " · " + f.queued + " queued" : "") + "</div>" +
-        (f.url ? "<div class='small'><a class='mono' target='_blank' rel='noopener' href='" + esc(f.url) + "'>" + esc(location.origin + f.url) + "</a></div>" : "") + "</div>";
+        "<div class='muted small'>Last run: " + (f.last_run ? "<b>" + esc(f.last_run.status) + "</b> " + esc(timeAgo(f.last_run.created_at)) + (f.last_run.duration_ms != null ? " · " + f.last_run.duration_ms + " ms" : "") : "never") + "</div>" +
+        (f.url ? "<div class='small'><span class='muted'>GET, POST, PUT, PATCH, DELETE</span> <a class='mono' target='_blank' rel='noopener' href='" + esc(f.url) + "'>" + esc(location.origin + f.url) + "</a></div>" : "") + "</div>";
       row.append(K.btn("Run", { cls: "sm ghost", onClick: () => runIt(f) }));
       row.append(K.btn("Runs", { cls: "sm ghost", onClick: () => runs(f) }));
       row.append(K.btn("Edit", { cls: "sm ghost", onClick: () => editor(f) }));
@@ -2481,7 +2545,7 @@
       const timeout = num(f ? f.timeout_s : Math.min(10, data.limits.timeout)), memory = num(f ? f.memory_mb : 128), conc = num(f ? f.concurrency : 1), retries = num(f ? f.retries : 2);
       const limits = el("div", "row"); limits.style.cssText = "gap:12px;flex-wrap:wrap";
       limits.append(field("Timeout (s)", timeout), field("Memory (MB)", memory), field("Concurrency", conc), field("Retries", retries));
-      b.append(field("Name", name), field("Runtime", rt), field("Code", code, f ? "Saving changed code creates version " + ((f.version || 0) + 1) + "." : "Define handler(event, context) (Python) or exports.handler (Node.js). Functions have no network access."),
+      b.append(field("Name", name), field("Runtime", rt), field("Code", code, f ? "Saving changed code creates version " + ((f.version || 0) + 1) + "." : "Define handler(event, context) (Python) or exports.handler (Node.js). Over HTTP, event has method, path, query, headers, body and json (the parsed JSON body); return {statusCode, headers, body} to choose the response. Standard library only: no package installs and no network access."),
         httpl, field("Schedule (cron, UTC)", sched), field("Run on project events", evs), limits);
       if (detail) {
         const vs = el("div", "small");
@@ -2533,10 +2597,86 @@
     return card;
   }
 
+  // API access (kova.account project tokens): tokens limited to this project, endpoint reference and examples.
+  async function apiAccessCard(p) {
+    const card = el("div", "card setting");
+    card.append(el("div", "card-head", "<div><h3>API access</h3><p>Automate this project from scripts and CI. Project tokens act as you, but only reach this project and its deployments.</p></div>"));
+    const body = el("div", "card-pad stack"); card.append(body);
+    let d;
+    try { d = await Api.get("/api/projects/" + p.slug + "/api-tokens"); } catch (e) { body.append(el("div", "muted small", esc(e.message))); return card; }
+    const base = d.base_url;
+    const bf = el("div", "field"); bf.innerHTML = "<label>Base URL</label>"; bf.append(copyBox(base)); body.append(bf);
+
+    // tokens
+    body.append(el("h4", "", "Project tokens"));
+    const list = el("div"); body.append(list);
+    const paint = (tokens) => {
+      list.innerHTML = "";
+      if (!tokens.length) { list.append(el("div", "muted small", "No project tokens yet.")); return; }
+      const now = new Date().toISOString();
+      tokens.forEach((t) => {
+        const r = el("div", "row small"); r.style.cssText = "padding:8px 0;border-top:1px solid var(--line);gap:10px";
+        r.innerHTML = "<div style='flex:1;min-width:0'><b>" + esc(t.name) + "</b> <span class='badge'>" + esc(d.scopes[t.scope] || t.scope) + "</span>" +
+          "<div class='muted'><code>" + esc(t.prefix) + "…</code> · created " + esc(timeAgo(t.created_at)) +
+          " · " + (t.last_used_at ? "last used " + esc(timeAgo(t.last_used_at)) + " · " + t.request_count + " request(s)" : "never used") +
+          " · " + (t.expires_at ? (t.expires_at < now ? "<span style='color:var(--bad)'>expired</span>" : "expires " + esc(t.expires_at.slice(0, 10))) : "no expiry") + "</div></div>";
+        r.append(K.btn("Revoke", { cls: "sm danger-ghost", onClick: () => confirmModal({ title: "Revoke " + t.name + "?", desc: "Scripts using this token stop working immediately.", confirmLabel: "Revoke", danger: true,
+          onConfirm: async () => { const x = await Api.del("/api/projects/" + p.slug + "/api-tokens/" + t.id); toast("Token revoked"); paint(x.tokens); } }) }));
+        list.append(r);
+      });
+    };
+    paint(d.tokens);
+    if (p.my_role !== "viewer") {
+      const g = el("div", "grid-2"); g.style.gridTemplateColumns = "minmax(0,2fr) minmax(0,1fr) minmax(0,1fr)"; g.style.alignItems = "end";
+      const nf = inputField("Token name", "", "e.g. github-actions");
+      const sf = el("div", "field"); sf.innerHTML = "<label>Scope</label>"; const ss = el("select", "select");
+      ss.innerHTML = Object.entries(d.scopes).map(([k, v]) => "<option value='" + k + "'" + (k === "deploy" ? " selected" : "") + ">" + esc(v) + "</option>").join(""); sf.append(ss);
+      const ef = el("div", "field"); ef.innerHTML = "<label>Expires</label>"; const es = el("select", "select");
+      es.innerHTML = "<option value='30'>30 days</option><option value='90' selected>90 days</option><option value='365'>1 year</option><option value=''>Never</option>"; ef.append(es);
+      g.append(nf.field, sf, ef);
+      const create = K.btn("Create token", { cls: "accent sm", icon: "plus", onClick: async () => {
+        spin(create, "Creating…");
+        try {
+          const r = await Api.post("/api/projects/" + p.slug + "/api-tokens", { name: nf.input.value.trim(), scope: ss.value, expires_days: es.value || null });
+          nf.input.value = ""; paint(r.tokens);
+          showSecret("Project API token", "Send it as an Authorization: Bearer header. Copy it now: Codeskys won't show it again.", r.token);
+        } catch (e) { toast(e.message, "error"); }
+        unspin(create);
+      } });
+      const cr = el("div"); cr.append(create);
+      body.append(g, cr);
+    }
+    body.append(el("div", "hint", "Read only: GET requests. Read + deploy: also deploy, roll back and cancel. Full access: also change settings and restart. Tokens can never create other tokens."));
+
+    // endpoints
+    body.append(el("h4", "", "Endpoints for this project"));
+    const tbl = el("div", "small"); tbl.style.cssText = "display:grid;grid-template-columns:auto minmax(0,1fr) auto;gap:8px 12px;align-items:baseline";
+    d.endpoints.forEach((e) => { tbl.insertAdjacentHTML("beforeend", "<b class='mono'>" + esc(e.method) + "</b><div style='min-width:0'><code class='ellipsis' style='display:block'>" + esc(e.path) + "</code><span class='muted'>" + esc(e.description) + "</span></div><span class='badge'>" + esc(d.scopes[e.scope]) + "</span>"); });
+    body.append(tbl, el("div", "hint", "Every route, with request and response shapes: <a class='link' href='" + esc(d.openapi_url) + "' target='_blank'>OpenAPI reference</a>."));
+
+    // examples
+    body.append(el("h4", "", "Examples"));
+    const url = base + "/projects/" + p.slug;
+    const ex = {
+      cURL: "export CODESKYS_TOKEN=kova_...\n\n# project status\ncurl -H \"Authorization: Bearer $CODESKYS_TOKEN\" \\\n  " + url + "\n\n# build and deploy\ncurl -X POST -H \"Authorization: Bearer $CODESKYS_TOKEN\" \\\n  -H \"Content-Type: application/json\" -d '{\"target\":\"production\"}' \\\n  " + url + "/deploy",
+      Python: "import os, requests\n\nURL = \"" + url + "\"\nH = {\"Authorization\": \"Bearer \" + os.environ[\"CODESKYS_TOKEN\"]}\n\nproject = requests.get(URL, headers=H).json()\ndep = requests.post(URL + \"/deploy\", headers=H, json={\"target\": \"production\"}).json()\nprint(dep[\"deployment\"][\"id\"], dep[\"deployment\"][\"status\"])",
+      JavaScript: "const URL = \"" + url + "\";\nconst H = { Authorization: \"Bearer \" + process.env.CODESKYS_TOKEN, \"Content-Type\": \"application/json\" };\n\nconst project = await (await fetch(URL, { headers: H })).json();\nconst dep = await (await fetch(URL + \"/deploy\", {\n  method: \"POST\", headers: H, body: JSON.stringify({ target: \"production\" }),\n})).json();\nconsole.log(dep.deployment.id, dep.deployment.status);",
+    };
+    const tabs = el("div", "tabs"); tabs.style.margin = "0";
+    const pre = el("pre", "mono small"); pre.style.cssText = "white-space:pre;overflow-x:auto;margin:0;padding:12px;border:1px solid var(--line);border-radius:8px";
+    const show = (k) => { pre.textContent = ex[k]; tabs.querySelectorAll("a").forEach((a) => a.classList.toggle("on", a.textContent === k)); };
+    Object.keys(ex).forEach((k) => { const a = el("a", "", k); a.href = "#"; a.onclick = (e) => { e.preventDefault(); show(k); }; tabs.append(a); });
+    const cp = K.btn("Copy example", { cls: "sm ghost", icon: "copy", onClick: () => navigator.clipboard.writeText(pre.textContent).then(() => toast("Copied")) });
+    const cpr = el("div"); cpr.append(cp);
+    body.append(tabs, pre, cpr); show("cURL");
+    return card;
+  }
+
+
   // AI (kova.aigateway): assistance and project API keys. Off unless the server has a provider.
   async function aiCard(p) {
     const card = el("div", "card setting");
-    card.append(el("div", "card-head", "<div><h3>AI assistance & API</h3><p>Optional. Uses only the AI providers this Codeskys server configured; deployment logs are redacted, and code is sent only when you paste it below.</p></div>"));
+    card.append(el("div", "card-head", "<div><h3>AI assistance</h3><p>Optional. Uses only the AI providers this Codeskys server configured; deployment logs are redacted, and code is sent only when you paste it below.</p></div>"));
     const body = el("div", "card-pad stack"); card.append(body);
     let d;
     try { d = await Api.get("/api/projects/" + p.slug + "/ai"); } catch (e) { body.append(el("div", "muted", esc(e.message))); return card; }
@@ -2557,7 +2697,7 @@
       } }));
       body.append(row, text, out);
       if (d.enabled) {
-        body.append(el("h4", "", "Project API keys"), el("div", "muted small", "OpenAI-compatible endpoint: <code>" + esc(d.endpoint) + "</code> (chat/completions, models)."));
+        body.append(el("h4", "", "AI gateway keys"), el("div", "muted small", "OpenAI-compatible endpoint: <code>" + esc(d.endpoint) + "</code> (chat/completions, models)."));
         d.keys.forEach((k) => { const r = el("div", "row small", "<code style='flex:1'>" + esc(k.prefix) + "…</code><span class='muted'>" + esc(k.name) + (k.revoked_at ? " · revoked" : "") + "</span>");
           if (!k.revoked_at) r.append(K.btn("Revoke", { cls: "sm danger-ghost", onClick: async () => { await Api.del("/api/projects/" + p.slug + "/ai/keys/" + k.id); K.render(); } })); body.append(r); });
         body.append(K.btn("New API key", { cls: "sm", icon: "plus", onClick: async () => { const r = await Api.post("/api/projects/" + p.slug + "/ai/keys", { name: "key" }); showSecret("AI API key", "Use it as a Bearer token. Codeskys won’t show it again.", r.key); } }));
@@ -2614,55 +2754,6 @@
     }
     return card;
   }
-  // People & access (kova.teams): direct project members, invitations and the project's team.
-  async function peopleCard(p) {
-    const card = el("div", "card setting");
-    card.append(el("div", "card-head", "<div><h3>People & access</h3><p>Share this project. Viewers read; developers deploy and change settings; admins also share and delete. Billing and limits stay with the owner.</p></div>"));
-    const body = el("div", "card-pad stack"); card.append(body);
-    let m;
-    try { m = await Api.get("/api/projects/" + p.slug + "/members"); } catch (e) { body.append(el("div", "muted", esc(e.message))); return card; }
-    const canManage = m.my_role === "owner" || m.my_role === "admin";
-    const roleSel = (cur) => { const s = el("select", "select"); ["viewer", "developer"].concat(m.my_role === "owner" ? ["admin"] : []).forEach((r) => { const o = el("option"); o.value = r; o.textContent = cap(r); o.selected = r === cur; s.append(o); }); return s; };
-    if (m.owner) body.append(el("div", "row", "<div style='flex:1'><b>" + esc(m.owner.name) + "</b> <span class='muted small'>" + esc(m.owner.email) + "</span></div><span class='badge accent'>Owner</span>"));
-    m.members.forEach((u) => {
-      const row = el("div", "row"); const who = el("div", "", "<b>" + esc(u.name) + "</b> <span class='muted small'>" + esc(u.email) + "</span>"); who.style.flex = "1"; row.append(who);
-      if (canManage && u.id !== State.user.id && (u.role !== "admin" || m.my_role === "owner")) {
-        const s = roleSel(u.role); s.onchange = async () => { try { await Api.patch("/api/projects/" + p.slug + "/members/" + u.id, { role: s.value }); toast("Role changed"); } catch (e) { toast(e.message, "error"); } };
-        row.append(s);
-        row.append(K.btn("Remove", { cls: "sm danger-ghost", onClick: () => confirmModal({ title: "Remove " + u.name + "?", desc: "Their access ends immediately.", confirmLabel: "Remove", danger: true, onConfirm: async () => { await Api.del("/api/projects/" + p.slug + "/members/" + u.id); toast("Removed"); K.render(); } }) }));
-      } else {
-        row.append(el("span", "badge", esc(cap(u.role))));
-        if (u.id === State.user.id) row.append(K.btn("Leave", { cls: "sm danger-ghost", onClick: () => confirmModal({ title: "Leave this project?", desc: "You lose access immediately.", confirmLabel: "Leave", danger: true, onConfirm: async () => { await Api.del("/api/projects/" + p.slug + "/members/" + u.id); go("#/projects"); } }) }));
-      }
-      body.append(row);
-    });
-    if (m.team) body.append(el("div", "muted small", "Also shared with everyone in the team <b>" + esc(m.team.name) + "</b> (by their team role)."));
-    m.invitations.forEach((i) => {
-      const row = el("div", "row", "<div style='flex:1'>" + esc(i.email) + " <span class='muted small'>invited as " + esc(i.role) + " · expires " + esc(i.expires_at.slice(0, 10)) + "</span></div>");
-      row.append(K.btn("Revoke", { cls: "sm ghost", onClick: async () => { await Api.del("/api/projects/" + p.slug + "/invites/" + i.id); K.render(); } }));
-      body.append(row);
-    });
-    if (canManage) {
-      const f = el("div", "row"); const email = el("input", "input"); email.type = "email"; email.placeholder = "name@example.com"; email.style.flex = "1";
-      const r = roleSel("developer");
-      f.append(email, r, K.btn("Invite", { cls: "accent sm", icon: "plus", onClick: async () => {
-        try { const res = await Api.post("/api/projects/" + p.slug + "/members", { email: email.value.trim(), role: r.value });
-          showSecret("Invitation created", "Send this link if the email does not arrive. Only " + res.invitation.email + " can accept it, within " + res.invitation.expires_in_days + " days.", res.invitation.link); }
-        catch (e) { toast(e.message, "error"); } } }));
-      body.append(f, el("div", "muted small", "Your plan allows " + m.member_limit + " people besides the owner."));
-    }
-    if (m.my_role === "owner") {
-      let teams = [];
-      try { teams = (await Api.get("/api/teams")).teams.filter((t) => t.my_role === "owner" || t.my_role === "admin"); } catch (_e) { /* none */ }
-      const tf = el("div", "row"); tf.append(el("span", "", "Team"));
-      const ts = el("select", "select"); ts.innerHTML = "<option value=''>No team</option>" + teams.map((t) => "<option value='" + t.id + "'" + (m.team && m.team.id === t.id ? " selected" : "") + ">" + esc(t.name) + "</option>").join("");
-      ts.onchange = async () => { try { await Api.post("/api/projects/" + p.slug + "/team", { team_id: ts.value ? Number(ts.value) : null }); toast("Saved"); K.render(); } catch (e) { toast(e.message, "error"); } };
-      const link = el("a", "link small", "Manage teams"); link.href = "#/settings?s=teams";
-      tf.append(ts, link);
-      body.append(tf);
-    }
-    return card;
-  }
 
   // Monitoring (kova.monitor): measured uptime, latency, traffic, container metrics and alerts. No estimates.
   async function monitoringCard(p) {
@@ -2708,13 +2799,15 @@
   // Managed databases (kova.dbservice): real databases on the platform's shared servers.
   async function databasesCard(p) {
     const card = el("div", "card setting");
-    const head = el("div", "card-head", "<div><h3>Databases</h3><p>A managed PostgreSQL, PostgreSQL + pgvector, MySQL, MariaDB, Redis or MongoDB database for this project. Its connection URL is added to your environment variables.</p></div><div class='actions'></div>");
+    const head = el("div", "card-head", "<div><h3>Databases</h3><p>A managed database for this project. Its connection URL is added to your environment variables.</p></div><div class='actions'></div>");
     card.append(head);
     const list = el("div");
     card.append(list);
     let data;
     try { data = await Api.get("/api/projects/" + p.slug + "/databases"); } catch (e) { list.append(el("div", "card-pad muted", esc(e.message))); return card; }
     const engines = data.engines || {};
+    const offered = Object.values(engines).filter((e) => e.available).map((e) => e.label);
+    if (offered.length) $("p", head).textContent = "A managed " + offered.join(" or ") + " database for this project. Its connection URL is added to your environment variables.";
     const anyAvailable = Object.values(engines).some((e) => e.available);
     if (anyAvailable) $(".actions", head).append(K.btn("Add database", { cls: "sm", icon: "plus", onClick: add }));
     else list.append(el("div", "card-pad muted small", "Managed databases are not available on this server yet."));
@@ -2771,55 +2864,6 @@
     return card;
   }
 
-  // Signed outgoing webhooks: deployment events POSTed to the student's own HTTPS endpoint.
-  async function outgoingHooksCard(p) {
-    const card = el("div", "card setting");
-    const head = el("div", "card-head", "<div><h3>Outgoing webhooks</h3><p>Codeskys POSTs a signed JSON event to your URL when a deployment starts, succeeds, fails or expires.</p></div><div class='actions'></div>");
-    card.append(head);
-    const list = el("div");
-    card.append(list);
-    let data;
-    try { data = await Api.get("/api/projects/" + p.slug + "/webhooks"); } catch (e) { list.append(el("div", "card-pad muted", esc(e.message))); return card; }
-    $(".actions", head).append(K.btn("Add webhook", { cls: "sm", icon: "plus", onClick: add }));
-    if (!data.webhooks.length) list.append(el("div", "card-pad muted small", "No webhooks yet."));
-    data.webhooks.forEach((h) => {
-      const row = el("div", "row"); row.style.cssText = "padding:12px 20px;border-top:1px solid var(--line);gap:10px";
-      row.innerHTML = "<div style='flex:1;min-width:0'><b class='mono ellipsis'>" + esc(h.url) + "</b><div class='muted small'>" + esc(h.events.join(", ")) +
-        " · " + (h.last_status ? "last delivery: " + esc(h.last_status) + " " + timeAgo(h.last_delivery_at) : "never delivered") + (h.is_active ? "" : " · <b>paused</b>") + "</div></div>";
-      row.append(K.btn("Test", { cls: "sm ghost", onClick: async () => { try { await Api.post("/api/projects/" + p.slug + "/webhooks/" + h.id + "/test"); toast("Test event queued"); } catch (e) { toast(e.message, "error"); } } }));
-      row.append(K.btn("History", { cls: "sm ghost", onClick: () => history(h) }));
-      row.append(K.btn(h.is_active ? "Pause" : "Resume", { cls: "sm ghost", onClick: async () => { await Api.patch("/api/projects/" + p.slug + "/webhooks/" + h.id, { is_active: !h.is_active }); K.render(); } }));
-      const del = el("button", "btn sm danger-ghost", svg("trash", "sm"));
-      del.onclick = () => confirmModal({ title: "Delete this webhook?", confirmLabel: "Delete", danger: true, onConfirm: async () => { await Api.del("/api/projects/" + p.slug + "/webhooks/" + h.id); toast("Webhook deleted"); K.render(); } });
-      row.append(del); list.append(row);
-    });
-    card.append(el("div", "card-foot", "<span class='muted small'>Verify <code>X-Codeskys-Signature</code> = <code>sha256=HMAC(secret, timestamp + \".\" + body)</code> using <code>X-Codeskys-Timestamp</code>.</span>"));
-    async function history(h) {
-      const r = await Api.get("/api/projects/" + p.slug + "/webhooks/" + h.id + "/deliveries");
-      const b = el("div");
-      if (!r.deliveries.length) b.append(el("div", "muted", "No deliveries yet."));
-      r.deliveries.forEach((x) => b.append(el("div", "row small", "<span class='badge " + (x.status === "delivered" ? "live" : x.status === "failed" ? "bad" : "warn") + "'>" + esc(x.status) +
-        "</span><b>" + esc(x.event) + "</b><span class='muted'>" + timeAgo(x.created_at) + " · " + x.attempts + " attempt(s)" + (x.response_code ? " · HTTP " + x.response_code : "") + (x.error ? " · " + esc(x.error) : "") + "</span>")));
-      openModal({ title: "Recent deliveries", body: b, foot: [K.btn("Close", { cls: "ghost", onClick: K.closeLayer })] });
-    }
-    function add() {
-      const b = el("div");
-      const uf = el("div", "field"); uf.innerHTML = "<label>Endpoint URL</label>"; const ui = el("input", "input mono"); ui.placeholder = "https://example.com/codeskys-hook"; uf.append(ui);
-      const ef = el("div", "field"); ef.innerHTML = "<label>Events</label>";
-      const boxes = data.events.map((ev) => { const l = el("label", "check"); l.innerHTML = "<input type='checkbox' checked value='" + esc(ev) + "'><div><b>" + esc(ev) + "</b></div>"; ef.append(l); return l.querySelector("input"); });
-      b.append(uf, ef);
-      const save = el("button", "btn accent", "Add webhook");
-      save.onclick = async () => {
-        spin(save, "Saving…");
-        try {
-          const r = await Api.post("/api/projects/" + p.slug + "/webhooks", { url: ui.value.trim(), events: boxes.filter((x) => x.checked).map((x) => x.value) });
-          K.closeLayer(); showSecret("Webhook added", "Copy the signing secret now — Codeskys won’t show it again.", r.secret); K.render();
-        } catch (e) { toast(e.message, "error"); unspin(save); }
-      };
-      openModal({ title: "Add outgoing webhook", body: b, foot: [K.btn("Cancel", { cls: "ghost", onClick: K.closeLayer }), save] });
-    }
-    return card;
-  }
 
   function settingCard(title, desc) {
     const card = el("div", "card setting");

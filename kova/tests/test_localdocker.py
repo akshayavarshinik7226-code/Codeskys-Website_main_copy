@@ -9,6 +9,7 @@ import json
 import tarfile
 import tempfile
 import shutil
+import subprocess
 import unittest
 from pathlib import Path
 from unittest import mock
@@ -161,6 +162,21 @@ class LocalDockerUnitTest(unittest.TestCase):
         self.assertEqual(app["environment"]["API_KEY"], "pa$$$$word$${HOME}")
         self.assertEqual(app["environment"]["PLAIN"], "x")
         self.assertEqual(app["mem_limit"], "512M")             # limits and hardening unchanged
+
+    def test_project_volumes_keep_their_name_and_survive_down(self):
+        doc = _doc({})
+        doc["services"]["app"]["volumes"] = [{"type": "volume", "source": "csv-demo-data", "target": "/data"}]
+        doc["volumes"] = {"csv-demo-data": {}}             # as composegen.with_volumes writes it
+        uuid = self.service(doc)
+        with mock.patch("kova.localdocker._run") as run:
+            run.return_value = subprocess.CompletedProcess([], 0, "", "")
+            path, _ = self.api._write_compose(uuid, self.api._meta(uuid))
+        written = json.loads(Path(path).read_text())
+        # external + exact name: compose neither prefixes it per app nor removes it on `down -v`
+        self.assertEqual(written["volumes"], {"csv-demo-data": {"name": "csv-demo-data", "external": True}})
+        self.assertIn({"type": "volume", "source": "csv-demo-data", "target": "/data"}, written["services"]["app"]["volumes"])
+        run.assert_called_once()
+        self.assertEqual(run.call_args[0][0], ["volume", "create", "--label", "codeskys.volume=1", "csv-demo-data"])
 
     def test_upload_context_is_the_archive_on_disk_and_the_token_is_checked(self):
         doc = _doc()

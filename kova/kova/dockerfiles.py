@@ -19,6 +19,7 @@ Safety properties, all checked again by ``composegen.assert_safe``:
 from __future__ import annotations
 
 import json
+import shlex
 import re
 
 from .gitinfo import FRAMEWORKS
@@ -223,14 +224,16 @@ def _node_image(version) -> str:
 
 
 def generate(project, python: str | None = None, host: str = "", java: str | None = None, workdir: str = "",
-             assets: bool = False, php: str | None = None) -> tuple[str, int]:
+             assets: bool = False, php: str | None = None, mounts=()) -> tuple[str, int]:
     """Return (Dockerfile text, port the app listens on). ``python``: the Python version for Python
     frameworks (default 3.12). ``host``: the app's public hostname, given to Django as a default.
     ``java``: the JDK for Spring Boot (default 21). ``workdir``: a folder of the build context the app
     runs in (a root directory whose code also reads folders next to it; Python and Node apps only).
     ``assets``: a Laravel app's package.json builds its front-end assets. ``php``: the PHP version
-    (default 8.4)."""
+    (default 8.4). ``mounts``: the project's persistent volume paths (kova.volumes); they are created owned by
+    the app user, and Docker copies that owner into a new, empty named volume, so the app can write to it."""
     s = settings(project)
+    mounts = ["/" + _path(m, "volume mount path") for m in mounts if m]
     if python is not None and python not in PYTHON_IMAGES:
         raise DockerfileError(f"Python {str(python)[:10]} is not available. Codeskys builds with Python "
                               + ", ".join(PYTHON_IMAGES) + ".")
@@ -275,7 +278,7 @@ def generate(project, python: str | None = None, host: str = "", java: str | Non
     if not s["start"]:
         raise DockerfileError("A start command is required for this framework.")
     if s["framework"] == "spring":
-        return _spring(lines, s, java or DEFAULT_JAVA)
+        return _spring(lines, s, java or DEFAULT_JAVA, mounts)
     if s["framework"] in PHP_FRAMEWORKS:
         return _php(lines, s, host, assets, php or DEFAULT_PHP)
     if s["framework"] in PYTHON_FRAMEWORKS:
@@ -291,11 +294,14 @@ def generate(project, python: str | None = None, host: str = "", java: str | Non
             lines += [_run(f"python -c 'import {server}' 2>/dev/null || pip install {PYTHON_SERVERS[server]}")]
         if s["framework"] == "gradio":
             lines += [_run(GRADIO_REQUESTS)]
+        lines += [_own_mounts(mounts, "10001:10001")] if mounts else []
         lines += ["USER 10001"]
         lines += [_run(s["build"])] if s["build"] else []
     else:
         lines += [f"FROM {s['node_image']}", "ENV CI=true NPM_CONFIG_PRODUCTION=false", "WORKDIR /app",
-                  _run("chown node:node /app"), "USER node", "COPY --chown=node:node . ."]
+                  _run("chown node:node /app")]
+        lines += [_own_mounts(mounts, "node:node")] if mounts else []
+        lines += ["USER node", "COPY --chown=node:node . ."]
         lines += [f"WORKDIR /app/{workdir}"] if workdir else []
         lines += [_run(s["install"])] if s["install"] else []
         lines += [_run(s["build"])] if s["build"] else []
@@ -316,7 +322,12 @@ def generate(project, python: str | None = None, host: str = "", java: str | Non
     return "\n".join(lines) + "\n", s["port"]
 
 
-def _spring(lines: list, s: dict, java: str) -> tuple[str, int]:
+def _own_mounts(mounts, owner: str) -> str:
+    quoted = " ".join(shlex.quote(m) for m in mounts)
+    return _run(f"mkdir -p {quoted} && chown {owner} {quoted}")
+
+
+def _spring(lines: list, s: dict, java: str, mounts=()) -> tuple[str, int]:
     """Build the jar with Maven or Gradle (the build command decides), run it on a JRE as an
     unprivileged user. SERVER_PORT makes Spring Boot listen on the app's port."""
     gradle = bool(re.search(r"(^|[\s;&/])gradlew?\b", s["build"] or ""))
@@ -324,7 +335,9 @@ def _spring(lines: list, s: dict, java: str) -> tuple[str, int]:
     lines += [_run(s["install"])] if s["install"] else []
     lines += [_run(s["build"])] if s["build"] else []
     lines += [_run(_PICK_JAR), f"FROM {JRE_IMAGES[java]}", _run("useradd --create-home --uid 10001 app"),
-              "WORKDIR /app", "COPY --from=build --chown=10001:10001 /out/ /app/", "USER 10001",
+              "WORKDIR /app", "COPY --from=build --chown=10001:10001 /out/ /app/"]
+    lines += [_own_mounts(mounts, "10001:10001")] if mounts else []
+    lines += ["USER 10001",
               # Heap from the container's memory limit, not the server's.
               f"ENV PORT={s['port']} SERVER_PORT={s['port']} SERVER_ADDRESS=0.0.0.0 "
               "JAVA_TOOL_OPTIONS=-XX:MaxRAMPercentage=75.0",

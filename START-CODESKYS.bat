@@ -34,6 +34,8 @@ set "KOVA_LOCAL_DOCKER=1"
 set "KOVA_SITES_DOMAIN="
 set "KOVA_STATIC_SITES_DOMAIN="
 set "KOVA_MANAGED_DATABASES=0"
+rem Persistent volumes: Docker named volumes kept across deployments (kova.volumes, kova.localdocker.sync_volumes).
+set "KOVA_VOLUMES=1"
 rem Sign-up codes are emailed (Brevo SMTP from instance-local\smtp.env, private and git-ignored).
 set "KOVA_EMAIL_OTP=1"
 if exist "%CD%\instance-local\smtp.env" (
@@ -41,6 +43,35 @@ if exist "%CD%\instance-local\smtp.env" (
   echo Email: verification codes are emailed with the settings in instance-local\smtp.env.
 ) else (
   echo Email: instance-local\smtp.env not found - verification codes are shown in the server window.
+)
+
+rem Managed databases: the shared local PostgreSQL server (container codeskys-local-postgres, data in the
+rem codeskys-local-pg volume). Its admin URL lives in instance-local\dbservice.env (private and git-ignored).
+if exist "%CD%\instance-local\dbservice.env" (
+  docker start codeskys-local-postgres >nul 2>&1
+  for /f "usebackq eol=# tokens=1,* delims==" %%A in ("%CD%\instance-local\dbservice.env") do set "%%A=%%B"
+  echo Databases: shared PostgreSQL from instance-local\dbservice.env.
+) else (
+  echo Databases: instance-local\dbservice.env not found - managed databases are unavailable.
+)
+
+rem Storage: the local Garage S3 server (container codeskys-garage from kova\infra\storage, data in the
+rem codeskys-storage_garage-* volumes). The website's settings live in instance-local\storage.env (private and git-ignored).
+if exist "%CD%\instance-local\storage.env" (
+  docker start codeskys-garage >nul 2>&1
+  for /f "usebackq eol=# tokens=1,* delims==" %%A in ("%CD%\instance-local\storage.env") do set "%%A=%%B"
+  echo Storage: Garage from instance-local\storage.env.
+) else (
+  echo Storage: instance-local\storage.env not found - object storage is unavailable.
+)
+
+rem Functions: the isolated function runner (kova\infra\functions\runner.py, 127.0.0.1:8790) runs each invocation
+rem in a locked-down container. Its URL and token live in instance-local\functions.env (private and git-ignored).
+if exist "%CD%\instance-local\functions.env" (
+  for /f "usebackq eol=# tokens=1,* delims==" %%A in ("%CD%\instance-local\functions.env") do set "%%A=%%B"
+  %CTL% runner
+) else (
+  echo Functions: instance-local\functions.env not found - functions are unavailable.
 )
 
 rem The server runs in its own window, independent of this one. cmd /k keeps that window open if the server

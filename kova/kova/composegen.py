@@ -806,7 +806,7 @@ def build_contexts(doc: dict) -> list:
 
 def for_service(project, dep, *, env_keys=(), runtime_url: str = "", app_context: str = "",
                 python: str | None = None, host: str = "", java: str | None = None, whole_repo: bool = False,
-                assets: bool = False, php: str | None = None) -> dict:
+                assets: bool = False, php: str | None = None, mounts=()) -> dict:
     """Engine wrapper: project/deployment rows -> the Coolify service compose document.
     ``app_context`` replaces the GitHub context (an uploaded project's build-source URL); ``python``,
     ``host``, ``java``, ``assets`` and ``php`` go to :func:`dockerfiles.generate`. ``whole_repo``: the build
@@ -822,7 +822,7 @@ def for_service(project, dep, *, env_keys=(), runtime_url: str = "", app_context
     if project["framework"] != "docker":
         try:
             inline, port = dockerfiles.generate(project, python=python, host=host, java=java, workdir=workdir,
-                                                assets=assets, php=php)
+                                                assets=assets, php=php, mounts=mounts)
         except dockerfiles.DockerfileError as exc:
             raise ComposeError(str(exc)) from None
     else:

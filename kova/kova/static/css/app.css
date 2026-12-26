@@ -1076,6 +1076,21 @@ a.mc-kpi:hover { background: var(--hover); }
 .rv-passed { list-style: none; padding-left: 16px; }
 .rv-passed li { display: flex; gap: 6px; align-items: flex-start; }
 .rv-passed svg { color: var(--live); flex: none; margin-top: 2px; }
+.rv-meter { height: 8px; }
+.rv-meter > div { transition: width .4s ease; }
+.rv-cats { gap: 6px; border-bottom: 1px solid var(--line); }
+.rv-settings summary { cursor: pointer; color: var(--muted); }
+.rv-settings .stack { margin-top: 12px; max-width: 560px; }
+.rv-settings .row input[type=checkbox] { margin-right: 6px; }
+.kvgrid b.muted { color: var(--muted); font-weight: 500; }
+.dt-table .rv-wide { min-width: 240px; }
+.rs-grid { gap: 14px; }
+.rs-grid > .card { min-width: 0; }
+@media (max-width: 900px) { .rs-grid { grid-template-columns: 1fr; } }
+.rs-stage { border: 1px solid var(--line); border-radius: var(--radius); padding: 8px 12px; }
+.rs-stage summary { cursor: pointer; }
+.rs-stage .rs-pre { margin-top: 8px; max-height: 420px; }
+.dt-table td.rv-rule { max-width: 190px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
 .badge.sev-critical { background: var(--bad); color: #fff; }
 @media (max-width: 640px) {
   .dt-search { max-width: none; flex: 1 1 100%; }

@@ -61,34 +61,47 @@ def change_password():
 # deploy — read everything, and trigger/cancel/redeploy/rollback/upload deployments; nothing else
 # read   — GET requests only
 TOKEN_SCOPES = {"full": "Full access", "deploy": "Read + deploy", "read": "Read only"}
-DEPLOY_WRITE = ("/deploy", "/redeploy", "/promote", "/cancel", "/upload")
+DEPLOY_WRITE = ("/deploy", "/redeploy", "/promote", "/rollback", "/cancel", "/upload")
 
 @bp.get("/tokens")
 @login_required
 def list_tokens():
-    rows = get_db().execute("SELECT * FROM api_tokens WHERE user_id = ? ORDER BY id DESC", (current_user()["id"],)).fetchall()
-    return jsonify(tokens=[{"id": r["id"], "name": r["name"], "prefix": r["prefix"], "created_at": r["created_at"],
-                            "last_used_at": r["last_used_at"], "expires_at": r["expires_at"],
-                            "scope": r["scope"]} for r in rows], scopes=list(TOKEN_SCOPES))
+    rows = get_db().execute("SELECT * FROM api_tokens WHERE user_id = ? AND project_id IS NULL ORDER BY id DESC",
+                            (current_user()["id"],)).fetchall()
+    return jsonify(tokens=[_token_public(r) for r in rows], scopes=list(TOKEN_SCOPES))
 
 
-@bp.post("/tokens")
-@login_required
-def create_token():
-    data = request.get_json(silent=True) or {}
+def _token_public(r):
+    return {"id": r["id"], "name": r["name"], "prefix": r["prefix"], "created_at": r["created_at"],
+            "last_used_at": r["last_used_at"], "expires_at": r["expires_at"], "scope": r["scope"],
+            "request_count": r["request_count"]}
+
+
+def _token_fields(data):
+    """(name, scope, expires_at) from a create request, or raises ValueError with the student-facing message."""
     name = str(data.get("name", "")).strip()[:60]
     if not name:
-        return jsonify(error="Name the token so you can recognise it later."), 400
+        raise ValueError("Name the token so you can recognise it later.")
     days = data.get("expires_days")
     expires = None
     if days:
         try:
             expires = (datetime.now(timezone.utc) + timedelta(days=int(days))).isoformat(timespec="seconds")
         except (TypeError, ValueError):
-            return jsonify(error="Expiry must be a number of days."), 400
+            raise ValueError("Expiry must be a number of days.") from None
     scope = str(data.get("scope") or "full")
     if scope not in TOKEN_SCOPES:
-        return jsonify(error="Scope must be one of: " + ", ".join(TOKEN_SCOPES)), 400
+        raise ValueError("Scope must be one of: " + ", ".join(TOKEN_SCOPES))
+    return name, scope, expires
+
+
+@bp.post("/tokens")
+@login_required
+def create_token():
+    try:
+        name, scope, expires = _token_fields(request.get_json(silent=True) or {})
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
     raw = "kova_" + secrets.token_urlsafe(32)
     db = get_db()
     user = current_user()
@@ -108,6 +121,84 @@ def revoke_token(tid):
     db.commit()
     audit("token.revoked", actor_id=user["id"], target=str(tid))
     return list_tokens()
+
+
+# ---------------------------------------------------------------- project API tokens
+# A project token works like a personal one (same scopes, acts as its creator) but only reaches one project:
+# kova.__init__.bearer_token refuses every other path. Managing these needs the dashboard session.
+
+def _token_project(slug):
+    from .projects import _load_project
+    return _load_project(slug, "developer")
+
+
+def _project_api(p):
+    rows = get_db().execute("SELECT * FROM api_tokens WHERE project_id = ? AND user_id = ? ORDER BY id DESC",
+                            (p["id"], current_user()["id"])).fetchall()
+    base = request.host_url.rstrip("/") + "/api/v1"
+    return jsonify(tokens=[_token_public(r) for r in rows], scopes=TOKEN_SCOPES, base_url=base,
+                   openapi_url=request.host_url.rstrip("/") + "/api/openapi.json",
+                   endpoints=[{"method": m, "path": path.format(slug=p["slug"]), "scope": sc, "description": d}
+                              for m, path, sc, d in PROJECT_ENDPOINTS])
+
+
+PROJECT_ENDPOINTS = (
+    ("GET", "/projects/{slug}", "read", "Project settings and live deployment"),
+    ("GET", "/projects/{slug}/deployments", "read", "Deployment history"),
+    ("GET", "/deployments/<id>", "read", "One deployment's status"),
+    ("GET", "/deployments/<id>/logs", "read", "Build and runtime logs"),
+    ("GET", "/projects/{slug}/env", "read", "Environment variable names"),
+    ("GET", "/projects/{slug}/app", "read", "Running application state"),
+    ("POST", "/projects/{slug}/deploy", "deploy", "Build and deploy the saved settings"),
+    ("POST", "/projects/{slug}/rollback", "deploy", "Redeploy the previous successful version"),
+    ("POST", "/deployments/<id>/cancel", "deploy", "Cancel a queued or running build"),
+    ("PATCH", "/projects/{slug}", "full", "Change build settings (does not deploy)"),
+    ("POST", "/projects/{slug}/app/restart", "full", "Restart the running app"),
+)
+
+
+@bp.get("/projects/<slug>/api-tokens")
+@login_required
+def project_tokens(slug):
+    p = _token_project(slug)
+    if p is None:
+        return jsonify(error="Project not found."), 404
+    return _project_api(p)
+
+
+@bp.post("/projects/<slug>/api-tokens")
+@login_required
+def create_project_token(slug):
+    p = _token_project(slug)
+    if p is None:
+        return jsonify(error="Project not found."), 404
+    try:
+        name, scope, expires = _token_fields(request.get_json(silent=True) or {})
+    except ValueError as exc:
+        return jsonify(error=str(exc)), 400
+    raw = "kova_" + secrets.token_urlsafe(32)
+    db = get_db()
+    user = current_user()
+    db.execute("INSERT INTO api_tokens (user_id, name, prefix, token_hash, created_at, expires_at, scope, project_id) "
+               "VALUES (?,?,?,?,?,?,?,?)", (user["id"], name, raw[:12], token_hash(raw), utcnow(), expires, scope, p["id"]))
+    db.commit()
+    audit("token.created", actor_id=user["id"], target=name, project_id=p["id"], detail=f"project token, scope {scope}")
+    out = _project_api(p).get_json()
+    return jsonify(out | {"token": raw}), 201
+
+
+@bp.delete("/projects/<slug>/api-tokens/<int:tid>")
+@login_required
+def revoke_project_token(slug, tid):
+    p = _token_project(slug)
+    if p is None:
+        return jsonify(error="Project not found."), 404
+    db = get_db()
+    user = current_user()
+    db.execute("DELETE FROM api_tokens WHERE id = ? AND user_id = ? AND project_id = ?", (tid, user["id"], p["id"]))
+    db.commit()
+    audit("token.revoked", actor_id=user["id"], target=str(tid), project_id=p["id"])
+    return _project_api(p)
 
 
 # ---------------------------------------------------------------- notifications

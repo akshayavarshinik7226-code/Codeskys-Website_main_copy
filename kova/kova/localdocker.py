@@ -40,6 +40,8 @@ from .engine import CoolifyError
 _UUID = re.compile(r"^loc[0-9a-f]{16}$")
 _SLUG = re.compile(r"^[a-z0-9](?:[a-z0-9-]{0,48}[a-z0-9])?$")
 _IMAGE_TAG = re.compile(r"^codeskys-local/[a-z0-9-]{1,50}:d[0-9]{1,12}$")
+_VOLUME = re.compile(r"^csv-[a-z0-9][a-z0-9-]{0,58}$")          # kova.volumes.volume_name
+VOLUME_TOOL = "alpine:3.20"
 _UPLOAD_URL = re.compile(r"/internal/build-source/([0-9]{1,12})/([A-Za-z0-9_-]{43})(?:-([1-9][0-9]?))?\.tar\.gz$")
 KEEP_IMAGES = 3                 # app images kept per project (the running one + two to go back to)
 MEMORY_RESERVE_MB = 384         # left free inside the Docker VM for builds and the engine itself
@@ -481,6 +483,13 @@ class LocalDocker:
         if not _IMAGE_TAG.match(image):
             raise LocalDockerError("invalid image tag")
         app["image"] = image
+        # Project volumes (kova.volumes) keep their exact name across deployments: created once here and
+        # declared external, so compose never prefixes them with the per-app project name and `down -v`
+        # (delete_app) never removes them. Only sync_volumes deletes one, after the owner deleted it.
+        for name in list(doc.get("volumes") or {}):
+            if _VOLUME.match(name):
+                _run(["volume", "create", "--label", "codeskys.volume=1", name], timeout=60, check=True)
+                doc["volumes"][name] = {"name": name, "external": True}
         path = release_dir / f"compose-{deployment}.json"
         path.write_text(json.dumps(doc, indent=1), encoding="utf-8")
         return path, {"deployment": deployment, "image": image, "built_at": time.time(), "healthy": False}
@@ -580,13 +589,57 @@ def collect_samples(app_config) -> list:
     return out
 
 
+# ------------------------------------------------------------ persistent volumes (the host agent's job, locally)
+def volume_size(name: str) -> int | None:
+    """Bytes stored in a project volume, measured read-only in a throwaway container without network."""
+    if not _VOLUME.match(name):
+        raise LocalDockerError("not a Codeskys volume name")
+    p = _run(["run", "--rm", "--network", "none", "-v", f"{name}:/v:ro", VOLUME_TOOL, "du", "-sk", "/v"], timeout=120)
+    return int(p.stdout.split()[0]) * 1024 if p.returncode == 0 and p.stdout.split() else None
+
+
+def sync_volumes(conn) -> dict:
+    """Measure kept volumes and remove deleted ones that no container uses (infra/volumes/agent.py sync)."""
+    from . import volumes as project_volumes
+    plan = project_volumes.agent_plan(conn)
+    existing = set(_run(["volume", "ls", "-q", "--filter", "label=codeskys.volume=1"], timeout=30, check=True).stdout.split())
+    sizes, removed, busy = {}, [], []
+    for name in plan["keep"]:
+        if _VOLUME.match(name) and name in existing:
+            n = volume_size(name)
+            if n is not None:
+                sizes[name] = n
+    for name in plan["delete"]:
+        if not _VOLUME.match(name):
+            continue
+        if name not in existing:
+            removed.append(name)
+        elif _run(["ps", "-aq", "--filter", f"volume={name}"], timeout=30, check=True).stdout.strip():
+            busy.append(name)
+        elif _run(["volume", "rm", name], timeout=60).returncode == 0:
+            removed.append(name)
+    project_volumes.apply_report(conn, sizes, removed)
+    return {"measured": sizes, "removed": removed, "still_in_use": busy}
+
+
 def start_collector(app_config, every: float = 15.0):
     """Sample the local app containers every ``every`` seconds into app_metrics (Compute, Observability)."""
     from .db import connect
     from . import monitor
 
     def loop():
+        tick = 0
         while True:
+            tick += 1
+            if app_config.get("VOLUMES_ENABLED") and tick % 4 == 1:       # about once a minute
+                try:
+                    conn = connect(app_config["DATABASE"])
+                    try:
+                        sync_volumes(conn)
+                    finally:
+                        conn.close()
+                except Exception:                   # a missing engine must never stop the website
+                    pass
             try:
                 # Keep the dashboards' engine figures warm so a page load never waits for docker.
                 _cache["engine_info"] = (time.time(), engine_info())

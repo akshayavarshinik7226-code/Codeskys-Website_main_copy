@@ -182,17 +182,21 @@ def _agent_ok():
     return bool(token) and hmac.compare_digest(request.headers.get("Authorization", ""), "Bearer " + token)
 
 
+def agent_plan(db) -> dict:
+    """Docker volume names to keep (and measure) and to delete. Used by the host agent and by kova.localdocker."""
+    rows = db.execute("SELECT v.*, p.slug FROM project_volumes v JOIN projects p ON p.id = v.project_id "
+                      "WHERE v.status IN ('active','detached','deleting')").fetchall()
+    gone = db.execute("SELECT name, project_slug FROM deleted_volume_names").fetchall()
+    return {"keep": [volume_name(r["slug"], r["name"]) for r in rows if r["status"] != "deleting"],
+            "delete": [volume_name(r["slug"], r["name"]) for r in rows if r["status"] == "deleting"]
+            + [volume_name(g["project_slug"], g["name"]) for g in gone]}
+
+
 @bp.get("/internal/volumes")
 def agent_list():
     if not _agent_ok():
         return jsonify(error="unauthorized"), 401
-    db = get_db()
-    rows = db.execute("SELECT v.*, p.slug FROM project_volumes v JOIN projects p ON p.id = v.project_id "
-                      "WHERE v.status IN ('active','detached','deleting')").fetchall()
-    gone = db.execute("SELECT name, project_slug FROM deleted_volume_names").fetchall()
-    return jsonify(ok=True, keep=[volume_name(r["slug"], r["name"]) for r in rows if r["status"] != "deleting"],
-                   delete=[volume_name(r["slug"], r["name"]) for r in rows if r["status"] == "deleting"]
-                   + [volume_name(g["project_slug"], g["name"]) for g in gone])
+    return jsonify(ok=True, **agent_plan(get_db()))
 
 
 @bp.post("/internal/volumes/report")
@@ -200,11 +204,16 @@ def agent_report():
     """{"sizes": {docker name: bytes}, "removed": [docker names]}"""
     if not _agent_ok():
         return jsonify(error="unauthorized"), 401
-    body, db = request.get_json(silent=True) or {}, get_db()
+    body = request.get_json(silent=True) or {}
+    apply_report(get_db(), body.get("sizes") or {}, body.get("removed") or [])
+    return jsonify(ok=True)
+
+
+def apply_report(db, sizes: dict, removed: list):
+    """Store measured sizes (alerting over-size volumes) and finish deletions the host has carried out."""
     rows = db.execute("SELECT v.*, p.slug, p.owner_id, p.name AS pname FROM project_volumes v JOIN projects p ON p.id = v.project_id "
                       "WHERE v.status != 'deleted'").fetchall()
     by_name = {volume_name(r["slug"], r["name"]): r for r in rows}
-    sizes = body.get("sizes") or {}
     for docker_name, size in sizes.items():
         r = by_name.get(docker_name)
         if r is None:
@@ -215,13 +224,12 @@ def agent_report():
             if _open_alert(db, r["project_id"], "volume", r["name"], f"{int(size) // 1048576} MB of {r['size_mb']} MB"):
                 _owner_notify(db, r["project_id"], "A volume is over its size",
                               f"Volume {r['name']} holds {int(size) // 1048576} MB; its size is {r['size_mb']} MB.")
-    for docker_name in body.get("removed") or []:
+    for docker_name in removed:
         r = by_name.get(docker_name)
         if r is not None and r["status"] == "deleting":
             db.execute("UPDATE project_volumes SET status = 'deleted' WHERE id = ?", (r["id"],))
         db.execute("DELETE FROM deleted_volume_names WHERE ? = 'csv-' || project_slug || '-' || name", (docker_name,))
     db.commit()
-    return jsonify(ok=True)
 
 
 @bp.get("/admin/volumes")
